@@ -1,0 +1,34 @@
+# predict on OrbStack: the server runs containerized — restart: unless-stopped
+# supersedes the launchd fallback (a crashed server is back in seconds, and
+# the container survives user logout, which a user LaunchAgent does not).
+#
+# ALL scheduling lives in this container: the in-app autorefresh thread
+# (intraday predictions, :00/:30) and the in-app scheduler thread (score
+# every :00/:30, close digest 16:15, morning brief 09:00 — ET, trading-day
+# aware). The host launchd plist and the OpenCode automations were retired
+# at cutover (2026-12-24); nothing on the host fires for predict anymore.
+# oMLX (LLM provider) stays on the host — reached via host.docker.internal.
+services:
+  predict:
+    build: .
+    container_name: predict
+    restart: unless-stopped
+    ports:
+      - "8777:8777" # LAN URL unchanged: http://192.168.2.66:8777
+    environment:
+      # oMLX serves on the HOST (:18000). Inside the container "localhost"
+      # is the container itself; OrbStack resolves host.docker.internal to
+      # the Mac (extra_hosts below keeps this portable to other runtimes).
+      OMLX_BASE_URL: http://host.docker.internal:18000/v1
+      TZ: America/New_York
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - .:/app # code + state: single source of truth on the host
+    working_dir: /app
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8777/api/health"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 30s

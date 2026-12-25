@@ -1,0 +1,706 @@
+"""FastAPI web UI for the predict tool."""
+from __future__ import annotations
+
+import json
+import pathlib
+
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel
+
+from . import analyze as analyze_mod
+from . import config
+from . import data as data_mod
+from . import quality as quality_mod
+from . import watchlist as watchlist_mod
+
+INDEX = pathlib.Path(__file__).parent / "static" / "index.html"
+
+
+def _autorefresh_loop() -> None:
+    """Background tick: runs the watchlist's current 30-min slot when due,
+    so predictions keep flowing without the UI being clicked. Shares the
+    atomic slot lock with the launchd-driven intraday_predict.py — the two
+    schedulers can never double-fire (see autorefresh.py)."""
+    import time as _time
+    from . import autorefresh
+    print("[autorefresh] thread started — watchlist slots will self-generate",
+          flush=True)
+    while True:
+        _time.sleep(30)
+        try:
+            for line in autorefresh.run_due(source="app"):
+                print(line, flush=True)
+        except Exception as e:
+            print(f"[autorefresh] tick failed: {e}", flush=True)
+
+
+# ---- batch-job scheduler (the container's replacement for the host launchd
+# job + OpenCode automations). The intraday predictions self-schedule via the
+# autorefresh thread above; these three are calendar batch jobs. Each script
+# is standalone and carries its own holiday guard + same-day dedup, so a
+# restart or a double-spawn can never double-post.
+_BATCH_JOBS = {
+    "score":  "scripts/score_pass.py",     # grade due predictions, every :00/:30
+    "digest": "scripts/daily_digest.py",   # close summary, 16:15 ET Mon-Fri
+    "brief":  "scripts/morning_brief.py",  # pre-market brief, 09:00 ET Mon-Fri
+}
+
+
+def scheduler_due(now_et, last: dict) -> list[tuple[str, object]]:
+    """Which batch jobs are due at `now_et`, given last-fired markers.
+
+    Pure (no I/O, no clock reads beyond the argument) so the schedule is
+    unit-testable. Returns [(job, fired_key), ...]:
+      score  — every 30-min slot (:00/:30), 24/7; idempotent, grades only
+               what is due, so an off-hours run is a cheap no-op
+      digest — 16:15 ET Mon-Fri, at most once per calendar day
+      brief  — 09:00 ET Mon-Fri, at most once per calendar day
+    """
+    due: list[tuple[str, object]] = []
+    slot = now_et.replace(minute=0 if now_et.minute < 30 else 30,
+                          second=0, microsecond=0)
+    if last.get("score") != slot:
+        due.append(("score", slot))
+    if now_et.weekday() < 5:  # Mon-Fri; holidays handled by the scripts' guard
+        if (now_et >= now_et.replace(hour=16, minute=15, second=0, microsecond=0)
+                and last.get("digest") != now_et.date()):
+            due.append(("digest", now_et.date()))
+        if (now_et >= now_et.replace(hour=9, minute=0, second=0, microsecond=0)
+                and last.get("brief") != now_et.date()):
+            due.append(("brief", now_et.date()))
+    return due
+
+
+def _scheduler_loop() -> None:
+    """Tick every 30s and spawn each due batch job as an isolated subprocess
+    (a job crash never takes the server down). Output appends to the job's log
+    file under the project root, which is the bind-mounted repo — so logs and
+    state stay on the host filesystem like everything else."""
+    import subprocess
+    import sys
+    import time
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from . import config
+    ET = ZoneInfo("America/New_York")
+    root = config.DATA_DIR.parent
+    logs = root / "logs"
+    logs.mkdir(exist_ok=True)
+    print("[scheduler] batch-job thread started — score :00/:30 · "
+          "digest 16:15 · brief 09:00 (ET)", flush=True)
+    last: dict = {}
+    while True:
+        time.sleep(30)
+        try:
+            now = datetime.now(ET)
+            for job, key in scheduler_due(now, last):
+                last[job] = key
+                script = _BATCH_JOBS[job]
+                logfile = (config.DATA_DIR / "scoring_pass.log" if job == "score"
+                           else logs / f"{job}.log")
+                try:
+                    with open(logfile, "a") as lf:
+                        subprocess.Popen([sys.executable, script],
+                                         stdout=lf, stderr=lf, cwd=str(root))
+                    print(f"[scheduler] spawned {job} ({now:%H:%M:%S} ET)",
+                          flush=True)
+                except Exception as e:
+                    print(f"[scheduler] spawn {job} failed: {e}", flush=True)
+        except Exception as e:
+            print(f"[scheduler] tick failed: {e}", flush=True)
+
+
+def _live_loop() -> None:
+    """Live session loop (15s tick, in-session only): poll Telegram fill
+    commands every tick; run the exit watch — TP/stop directives + settlement
+    pushes with per-reporter P&L — every ~2 min. The 30-min score pass cannot
+    deliver mid-trade exits for a 30-min ticket; this can. Every fills.py
+    call is guarded and never raises, and settlement pushes are deduped
+    cross-process (fills.claim_push), so a boundary double-fire with the
+    :00/:30 score pass pushes exactly once."""
+    import time as _time
+    from datetime import datetime as _dt
+    from . import fills as fills_mod
+    print("[live] fill-poll + exit-watch thread started — 09:25–16:30 ET weekdays",
+          flush=True)
+    tick = 0
+    while True:
+        _time.sleep(15)
+        try:
+            now = _dt.now(fills_mod.ET)
+            if now.weekday() >= 5:
+                continue
+            minutes = now.hour * 60 + now.minute
+            if not (9 * 60 + 25 <= minutes <= 16 * 60 + 30):
+                continue  # session window: pre-open ready, post-close settle
+            fills_mod.poll_fills(now)
+            tick += 1
+            if tick % 8 == 0:          # ~2 min: exit-watch cadence
+                fills_mod.watch_exits(now)
+        except Exception as e:
+            print(f"[live] tick failed: {e}", flush=True)
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    import threading
+    threading.Thread(target=_autorefresh_loop, name="autorefresh",
+                     daemon=True).start()
+    threading.Thread(target=_scheduler_loop, name="scheduler",
+                     daemon=True).start()
+    threading.Thread(target=_live_loop, name="live-fills",
+                     daemon=True).start()
+    yield
+
+
+app = FastAPI(title="predict", lifespan=_lifespan)
+
+
+class AnalyzeRequest(BaseModel):
+    symbol: str
+    horizon: str = "close"
+    mode: str = "live"   # "live" (sampled + conditional re-reads) | "audit" (greedy, reproducible)
+
+
+class WatchlistRequest(BaseModel):
+    symbol: str = ""   # required for POST add; ignored on PATCH (path wins)
+    horizon: str | None = None
+    enabled: bool | None = None
+    telegram_chat_id: str | None = None
+
+
+class SettingsPatch(BaseModel):
+    telegram: dict | None = None
+    predict: dict | None = None
+    options: dict | None = None
+
+
+class TelegramTestRequest(BaseModel):
+    chat_id: str = ""
+
+
+class CalibrationResetRequest(BaseModel):
+    symbol: str = ""            # "" or "*" = every symbol
+    archive_scorecard: bool = False
+
+
+@app.get("/api/watchlist")
+def api_watchlist_list():
+    return watchlist_mod.load()
+
+
+@app.post("/api/watchlist")
+def api_watchlist_add(req: WatchlistRequest):
+    symbol = req.symbol.strip().upper()
+    if not symbol:
+        return JSONResponse({"error": "symbol required"}, status_code=400)
+    items = watchlist_mod.add(symbol, req.horizon, req.telegram_chat_id or "")
+    if req.enabled is not None:
+        items = watchlist_mod.set_enabled(symbol, req.enabled)
+    return items
+
+
+@app.patch("/api/watchlist/{symbol}")
+def api_watchlist_update(symbol: str, req: WatchlistRequest):
+    """Partial edit (Settings page): horizon / enabled / telegram_chat_id."""
+    return watchlist_mod.update(symbol, horizon=req.horizon, enabled=req.enabled,
+                                telegram_chat_id=req.telegram_chat_id)
+
+
+@app.delete("/api/watchlist/{symbol}")
+def api_watchlist_remove(symbol: str):
+    return watchlist_mod.remove(symbol)
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return INDEX.read_text()
+
+
+@app.post("/api/analyze")
+def api_analyze(req: AnalyzeRequest):
+    symbol = req.symbol.strip().upper()
+    if not symbol:
+        return JSONResponse({"error": "symbol required"}, status_code=400)
+    try:
+        record = analyze_mod.analyze(symbol, req.horizon.strip() or "close",
+                                     mode=(req.mode or "live").strip().lower())
+        return record
+    except Exception as e:
+        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+
+
+@app.get("/api/history")
+def api_history(symbol: str | None = None, limit: int = 20):
+    files = sorted(config.DATA_DIR.glob("*.json"), reverse=True)[: limit * 3]
+    out = []
+    for f in files:
+        if f.name in ("scorecard.json", "adaptive_state.json", "settings.json",
+                      "watchlist.json", "paper_positions.json", "tuning_state.json"):
+            continue
+        try:
+            r = json.loads(f.read_text())
+        except Exception:
+            continue
+        if not isinstance(r, dict) or "prediction" not in r:
+            continue
+        if symbol and r.get("symbol") != symbol.upper():
+            continue
+        out.append({
+            "file": f.name,
+            "symbol": r.get("symbol"),
+            "horizon": r.get("horizon_input"),
+            "target_et": (r.get("horizon") or {}).get("target_et"),
+            "created_at": r.get("created_at"),
+            "spot": (r.get("snapshot_at_analysis") or {}).get("spot"),
+            "prediction": r.get("prediction"),
+        })
+        if len(out) >= limit:
+            break
+    return out
+
+
+@app.get("/api/health")
+def health():
+    from . import llm
+    try:
+        model = llm.detect_model()
+        return {"status": "ok", "omlx_model": model}
+    except Exception as e:
+        return JSONResponse({"status": "degraded", "error": str(e)}, status_code=503)
+
+
+@app.get("/api/replay")
+def api_replay(symbol: str | None = None, fingerprint: str | None = None,
+               limit: int = 50):
+    """Deterministic verdict replay (the audit half of "verify me").
+
+    Re-derives the options verdict from a stored record's inputs through the
+    CURRENT gates — no LLM call, fully repeatable. `match: true` proves the
+    verdict was a faithful function of its inputs; `match: false` surfaces
+    pipeline drift (a new event gate / U-factor would trade this old tape
+    differently) instead of hiding it. Locate a record by snapshot
+    fingerprint, or by the newest record for a symbol."""
+    from . import replay as replay_mod
+    skip = ("scorecard.json", "adaptive_state.json", "settings.json",
+            "watchlist.json", "paper_positions.json", "tuning_state.json")
+    files = sorted(config.DATA_DIR.glob("*.json"), reverse=True)[: limit * 3]
+    for f in files:
+        if f.name in skip:
+            continue
+        try:
+            r = json.loads(f.read_text())
+        except Exception:
+            continue
+        if not isinstance(r, dict) or "prediction" not in r:
+            continue
+        if symbol and r.get("symbol") != symbol.upper():
+            continue
+        if fingerprint and r.get("snapshot_hash") != fingerprint:
+            continue
+        result = replay_mod.replay_verdict(r)
+        result.update({"file": f.name, "created_at": r.get("created_at"),
+                       "symbol": r.get("symbol")})
+        return result
+    return JSONResponse({"error": "no matching record", "symbol": symbol,
+                         "fingerprint": fingerprint}, status_code=404)
+
+
+@app.post("/api/score")
+def api_score():
+    """Score all predictions whose horizon has passed."""
+    try:
+        results = analyze_mod.scoring.score_all()
+        return {"scored": results, "stats": analyze_mod.scoring.calibration_stats()}
+    except Exception as e:
+        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+
+
+@app.get("/api/calibration")
+def api_calibration():
+    """Rolling accuracy stats + correction hints."""
+    try:
+        return analyze_mod.scoring.calibration_stats()
+    except Exception as e:
+        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+
+
+@app.get("/api/quality")
+def api_quality(symbol: str):
+    """Data-quality report for a symbol (feed lag, bridging)."""
+    try:
+        return analyze_mod.quality.full_quality_report(symbol.strip().upper())
+    except Exception as e:
+        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+
+
+@app.get("/api/selfhealing")
+def api_selfhealing(symbol: str | None = None):
+    """Self-healing controller state: learned scales, drift status, audit log,
+    plus the global prob-stabilizer α-tuner. Per-symbol when ?symbol= is
+    given (watchlist-aware); the tuner is global by design."""
+    try:
+        from . import adaptive, tuning
+        out = adaptive.summary(symbol)
+        try:
+            out["tuning"] = tuning.summary()
+        except Exception:
+            pass
+        return out
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.get("/api/selfhealing/all")
+def api_selfhealing_all():
+    """Every symbol's controller bucket (Settings page calibration table)."""
+    try:
+        from . import adaptive
+        return adaptive.all_summaries()
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+# ---------------------------------------------------------------- settings page
+
+@app.get("/api/settings")
+def api_settings_get():
+    """Current settings (token masked — never echoed back)."""
+    from . import settings as settings_mod
+    return settings_mod.public_view()
+
+
+@app.patch("/api/settings")
+def api_settings_patch(req: SettingsPatch):
+    """Apply a whitelisted partial patch; unknown keys ignored."""
+    from . import settings as settings_mod
+    try:
+        settings_mod.save(req.model_dump(exclude_none=True))
+        return settings_mod.public_view()
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.post("/api/settings/telegram/test")
+def api_telegram_test(req: TelegramTestRequest):
+    """Send a probe message (default chat unless chat_id given)."""
+    from . import settings as settings_mod, telegram
+    chat = (req.chat_id or "").strip() or settings_mod.tg_default_chat()
+    if not chat:
+        return JSONResponse({"error": "no default chat configured — set one first"},
+                            status_code=400)
+    ok = telegram.send("✅ predict — settings test OK", chat_id=chat)
+    return {"sent": ok, "chat_id": chat}
+
+
+@app.get("/api/settings/telegram/chats")
+def api_telegram_chats():
+    """Chats the bot can address, resolved to names (Settings chat picker)."""
+    from . import telegram
+    try:
+        return {"chats": telegram.discover_chats()}
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+@app.get("/api/settings/telegram/resolve")
+def api_telegram_resolve(chat_id: str):
+    """Resolve one chat id to its name (cached)."""
+    from . import telegram
+    info = telegram.get_chat_info(chat_id)
+    return info if info else JSONResponse({"error": "unresolved"}, status_code=404)
+
+
+@app.post("/api/settings/calibration/reset")
+def api_calibration_reset(req: CalibrationResetRequest):
+    """Reset the self-healing controller to neutral priors.
+    symbol=''/'*' resets every symbol; archive_scorecard also moves the
+    graded history + accuracy log into predictions/archive/ (recoverable)."""
+    from . import adaptive, scoring, tuning, settings as _s  # noqa: F401
+    try:
+        if (req.symbol or "").strip() in ("", "*"):
+            syms = list(adaptive.all_summaries().keys()) or [adaptive.DEFAULT_SYMBOL]
+            for s in syms:
+                adaptive.reset(s)
+            tuning.reset()  # global α-tuner back to its neutral prior too
+            reset_what = "all"
+        else:
+            adaptive.reset(req.symbol)
+            reset_what = req.symbol.strip().upper()
+        archived = []
+        if req.archive_scorecard:
+            import shutil
+            from datetime import datetime
+            from zoneinfo import ZoneInfo
+            adir = config.DATA_DIR / "archive"
+            adir.mkdir(exist_ok=True)
+            stamp = datetime.now(ZoneInfo("America/New_York")).strftime("%Y%m%d_%H%M%S")
+            for f in (scoring.SCORECARD, config.DATA_DIR / "accuracy_log.csv"):
+                if f.exists():
+                    dest = adir / f"{f.stem}_{stamp}{f.suffix}"
+                    shutil.move(str(f), str(dest))
+                    archived.append(str(dest.name))
+        return {"reset": reset_what, "archived": archived}
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+def _lan_ips() -> list[str]:
+    import socket
+    ips = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip not in ips and not ip.startswith("127."):
+                ips.append(ip)
+    except Exception:
+        pass
+    return ips
+
+
+@app.get("/api/options")
+def api_options():
+    """Options layer dashboard: settings, paper stats, open positions,
+    latest per-symbol verdict."""
+    from . import options
+    return options.dashboard()
+
+
+@app.post("/api/options/reset")
+def api_options_reset():
+    """Wipe the paper-position log (e.g. after retuning thresholds)."""
+    from . import options
+    options.reset_paper()
+    return {"reset": True}
+
+
+@app.get("/api/system")
+def api_system():
+    """Read-only system facts shown on the Settings page."""
+    import os
+    from . import settings as settings_mod
+    info = {
+        "host": os.environ.get("PREDICT_HOST", "0.0.0.0"),
+        "port": 8777,
+        "urls": ["http://localhost:8777"] +
+                [f"http://{ip}:8777" for ip in _lan_ips()],
+        "omlx_base_url": config.OMLX_BASE_URL,
+        "omlx_model": None,
+        "data_dir": str(config.DATA_DIR),
+        "settings_file": str(settings_mod.SETTINGS_FILE),
+        "watchlist_file": str(watchlist_mod.WATCHLIST_FILE),
+        "watchlist_count": len(watchlist_mod.load()),
+        "telegram": {
+            "enabled": settings_mod.tg_enabled(),
+            "token_set": bool(settings_mod.tg_token()),
+            "default_chat": settings_mod.tg_default_chat(),
+            "dm_chat": settings_mod.tg_dm_chat(),
+        },
+    }
+    try:
+        from . import llm
+        info["omlx_model"] = llm.detect_model()
+    except Exception as e:
+        info["omlx_error"] = str(e)
+    try:
+        from . import scoring
+        info["scored_count"] = len(scoring.load_scorecard())
+    except Exception:
+        info["scored_count"] = None
+    return info
+
+
+@app.get("/api/accuracy")
+def api_accuracy(limit: int = 50):
+    """Running accuracy history (from the scheduled scoring passes)."""
+    import csv
+    log = analyze_mod.config.DATA_DIR / "accuracy_log.csv"
+    if not log.exists():
+        return {"rows": []}
+    try:
+        with log.open() as f:
+            rows = list(csv.DictReader(f))
+        return {"rows": rows[-limit:]}
+    except Exception as e:
+        return JSONResponse({"error": str(e)}, status_code=500)
+
+
+def _infer_market_state(now_et):
+    """yfinance fast_info often lacks market_state — fall back to the session
+    calendar (half-days + holidays included), not a fixed 9:30-16:00 rule: a
+    fixed rule calls 13:05 on a half-day 'REGULAR' and an open market holiday
+    a trading day."""
+    try:
+        from . import session as session_mod
+        st = session_mod.market_status(now_et).get("state")
+        return {"open": "REGULAR", "pre": "PRE"}.get(st, "CLOSED")
+    except Exception:
+        from datetime import time as dtime
+        if now_et.weekday() >= 5:
+            return "CLOSED"
+        t = now_et.time()
+        if dtime(9, 30) <= t < dtime(16, 0):
+            return "REGULAR"
+        if dtime(4, 0) <= t < dtime(9, 30):
+            return "PRE"
+        if dtime(16, 0) <= t < dtime(20, 0):
+            return "POST"
+        return "CLOSED"
+
+
+@app.get("/api/live")
+def api_live(symbol: str):
+    """Lightweight real-time snapshot for UI polling (no news, no options, no LLM)."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    symbol = symbol.strip().upper()
+    et = ZoneInfo("America/New_York")
+    now = datetime.now(et)
+    out = {"symbol": symbol, "server_now": now.isoformat(timespec="seconds")}
+    try:
+        from . import session as session_mod
+        out["market_status"] = session_mod.market_status(now)
+    except Exception:
+        pass
+    try:
+        q = data_mod.fetch_quote(symbol)
+        out.update({
+            "price": q.get("last_price"),
+            "previous_close": q.get("previous_close"),
+            "day_high": q.get("day_high"),
+            "day_low": q.get("day_low"),
+            "market_state": q.get("market_state") or _infer_market_state(now),
+            "change_pct": (round((q["last_price"] / q["previous_close"] - 1) * 100, 3)
+                           if q.get("last_price") and q.get("previous_close") else None),
+        })
+    except Exception as e:
+        out["error"] = str(e)
+    try:
+        h = quality_mod.minute_bars(symbol, period="1d")
+        if h is not None and not h.empty:
+            last = h.index[-1]
+            out["feed_last_bar"] = last.strftime("%H:%M")
+            out["feed_lag_min"] = round((now - last).total_seconds() / 60.0, 1)
+            out["feed_price"] = round(float(h.Close.iloc[-1]), 2)
+    except Exception:
+        pass
+    # bridge: for symbols Yahoo doesn't stream intraday (indices) the native
+    # feed lags by minutes — the header would show that stale print as "the
+    # price" while the analysis pipeline anchors on the bridged spot. Expose
+    # both (native kept for honesty); the UI shows the bridged one when the
+    # feed is stale and labels it with the real bridge note.
+    try:
+        bp, note = quality_mod.bridged_price(symbol)
+        if bp is not None:
+            out["bridged_price"] = bp
+            out["bridge_note"] = note
+    except Exception:
+        pass
+    return out
+
+
+def _latest_record(symbol: str):
+    for f in sorted(config.DATA_DIR.glob("*.json"), reverse=True):
+        if f.name in ("scorecard.json", "adaptive_state.json", "settings.json",
+                      "watchlist.json", "paper_positions.json", "tuning_state.json"):
+            continue
+        try:
+            r = json.loads(f.read_text())
+        except Exception:
+            continue
+        if isinstance(r, dict) and r.get("symbol") == symbol:
+            return r
+    return None
+
+
+@app.get("/api/latest")
+def api_latest(symbol: str):
+    """Full latest prediction record for a symbol (report included) — boot payload."""
+    symbol = symbol.strip().upper()
+    rec = _latest_record(symbol)
+    return rec if rec else {"symbol": symbol, "prediction": None}
+
+
+@app.get("/api/session")
+def api_session(symbol: str):
+    """Session board: the trading day as a slot map — per-slot priced
+    corridors (U-shaped sigma ladder), session levels, live 30-min verdicts
+    dropped into their slot, and the intraday ✓/✗ scoreboard."""
+    symbol = symbol.strip().upper()
+    try:
+        from . import session as session_mod
+        return session_mod.board(symbol)
+    except Exception as e:
+        return JSONResponse({"symbol": symbol, "error": str(e)}, status_code=500)
+
+
+@app.get("/api/tracking")
+def api_tracking(symbol: str):
+    """Latest prediction for a symbol + its score (once graded) — powers the
+    live tracking panel so the UI shows progress, not a cold snapshot."""
+    symbol = symbol.strip().upper()
+    rec = _latest_record(symbol)
+    if rec is None:
+        return {"symbol": symbol, "prediction": None}
+    hz = rec.get("horizon") or {}
+    target_s = hz.get("target_et")
+    score = None
+    try:
+        for e in analyze_mod.scoring.load_scorecard():
+            if e.get("symbol") != symbol or e.get("target_et") != target_s:
+                continue
+            # exact record match first: several records can share one target
+            # (a manual re-run of a clamped close, for instance) — the panel
+            # must grade the record the hero shows, not just the first entry
+            # carrying that target. Legacy entries without created_at remain
+            # a fallback.
+            if e.get("created_at"):
+                if e["created_at"] == rec.get("created_at"):
+                    score = e
+                    break
+            elif score is None:
+                score = e
+    except Exception:
+        pass
+    snap = rec.get("snapshot_at_analysis") or {}
+    # sigma + total horizon length let the UI express the live drift against
+    # the target in remaining-time σ ("is +2 pts still realistic?") instead of
+    # only against the full-period band
+    horizon_minutes = None
+    try:
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        created = datetime.fromisoformat(rec.get("created_at") or "")
+        target = datetime.fromisoformat(target_s or "")
+        if created.tzinfo is None:  # stored naive — it's ET wall clock
+            created = created.replace(tzinfo=ZoneInfo("America/New_York"))
+        horizon_minutes = round((target - created).total_seconds() / 60.0, 1)
+    except Exception:
+        pass
+    return {
+        "symbol": symbol,
+        "created_at": rec.get("created_at"),
+        "target_et": target_s,
+        "horizon_label": hz.get("label"),
+        "spot_at_analysis": snap.get("spot"),
+        "previous_close": snap.get("previous_close"),
+        "sigma_pct": snap.get("sigma_pct"),
+        "horizon_minutes": horizon_minutes,
+        "prediction": rec.get("prediction"),
+        "score": score,
+    }
+
+
+def main():
+    import uvicorn
+    # 0.0.0.0 so other machines on the LAN can reach the UI (was 127.0.0.1)
+    import os
+    host = os.environ.get("PREDICT_HOST", "0.0.0.0")
+    uvicorn.run(app, host=host, port=8777)
+
+
+if __name__ == "__main__":
+    main()

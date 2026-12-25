@@ -1,0 +1,245 @@
+"""Stage 2: deterministic feature extraction — vol math, bands, trend flags.
+
+These numbers are computed in Python (not by the LLM) and handed to the model
+as ground-truth anchors so the prediction can't hallucinate arithmetic.
+"""
+from __future__ import annotations
+
+import re
+from datetime import datetime, time as dtime, timedelta
+from zoneinfo import ZoneInfo
+
+from . import config
+
+ET = ZoneInfo("America/New_York")
+
+
+def parse_horizon(horizon: str, now_et: datetime | None = None) -> dict:
+    """Parse a horizon string into a target datetime (ET) and minutes-of-session math.
+
+    Supported forms:
+      "close"            -> today 16:00 ET
+      "12:30" / "12:30pm"-> today at that clock time (ET)
+      "tomorrow close"   -> next trading day 16:00 ET
+      "1d" / "2d" / "1w" / "2w" / "1mo" -> N trading days ahead at 16:00 ET
+    Returns dict with: label, target_et (iso), minutes_ahead, trading_days_ahead.
+    """
+    now_et = now_et or datetime.now(ET)
+    h = (horizon or "close").strip().lower()
+
+    target = None
+    label = horizon
+
+    # relative minutes/hours ahead, e.g. "30m" / "45min" / "1h"
+    m3 = re.match(r"^(\d+)\s*(m|min|mins|h|hr|hour)s?$", h)
+    if m3:
+        n_mins = int(m3.group(1)) * (60 if m3.group(2)[0] == "h" else 1)
+        target = now_et + timedelta(minutes=n_mins)
+        label = f"in {n_mins} min"
+        # never target past today's close: a 15:33 "30m" call means the close
+        # (half days close at 13:00; after the bell there is nothing to clamp to)
+        cm = config.session_close_min(now_et.date())
+        close_today = now_et.replace(hour=cm // 60, minute=cm % 60,
+                                     second=0, microsecond=0)
+        if now_et < close_today and target > close_today:
+            target = close_today
+            label = f"in {n_mins} min (clamped to {cm // 60:02d}:{cm % 60:02d} close)"
+
+    # explicit clock time today, e.g. "12:30" or "12:30pm" or "12:30 ET"
+    m = re.match(r"^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?( et)?$", h)
+    if m3:
+        pass  # target already set above
+    elif m and ("close" not in h) and ("d" not in re.sub(r"[ap]m", "", h)) and ("w" not in h) and ("mo" not in h):
+        hour = int(m.group(1))
+        minute = int(m.group(2) or 0)
+        if m.group(3) == "pm" and hour < 12:
+            hour += 12
+        if m.group(3) == "am" and hour == 12:
+            hour = 0
+        if hour > 23 or minute > 59:
+            raise ValueError(f"unrecognized horizon format: {horizon!r}")
+        target = now_et.replace(hour=hour, minute=minute, second=0, microsecond=0)
+        if target <= now_et:  # time already passed today -> roll to next trading day
+            target = _add_trading_days(target, 1)
+        label = f"{hour:02d}:{minute:02d} ET"
+
+    elif h in ("close", "today", ""):
+        cm = config.session_close_min(now_et.date())
+        target = now_et.replace(hour=cm // 60, minute=cm % 60,
+                                second=0, microsecond=0)
+        label = f"today's close ({cm // 60:02d}:{cm % 60:02d} ET)"
+
+    elif "tomorrow" in h:
+        target = _session_close_ahead(now_et, 1)
+        label = "tomorrow's close"
+
+    else:
+        # Nd / Nw / Nmo
+        m2 = re.match(r"^(\d+)\s*(d|w|mo|day|week|month)", h)
+        n = int(m2.group(1)) if m2 else 1
+        unit = (m2.group(2) if m2 else "d")
+        days = {"d": 1, "day": 1, "w": 5, "week": 5, "mo": 21, "month": 21}[unit] * n
+        target = _session_close_ahead(now_et, days)
+        label = f"close in {n} {unit}"
+
+    minutes_ahead = max(0.0, (target - now_et).total_seconds() / 60.0)
+    # convert wall-clock minutes ahead into trading minutes ahead
+    trading_minutes = _trading_minutes_between(now_et, target)
+    trading_days = trading_minutes / config.TRADING_MINUTES_PER_DAY
+
+    # U-shaped intraday vol correction (single-session windows only):
+    # uniform sqrt(t) scaling calls 11:00 as volatile as 09:30; the ladder
+    # used by the session board lives in session.py — one source of truth.
+    try:
+        from . import session as session_mod
+        u_factor = round(session_mod.intraday_factor(now_et, target), 4)
+    except Exception:
+        u_factor = 1.0
+
+    return {
+        "label": label,
+        "target_et": target.isoformat(),
+        "minutes_ahead": round(minutes_ahead, 1),
+        "trading_minutes_ahead": round(trading_minutes, 1),
+        "trading_days_ahead": round(trading_days, 3),
+        "intraday_factor": u_factor,
+    }
+
+
+def _add_trading_days(dt: datetime, n: int) -> datetime:
+    from datetime import timedelta
+    added = 0
+    while added < n:
+        dt = dt + timedelta(days=1)
+        if config.is_trading_day(dt.date()):  # skips weekends AND holidays
+            added += 1
+    return dt
+
+
+def _session_close_ahead(now_et: datetime, trading_days: int) -> datetime:
+    """Close time `trading_days` trading days ahead — half-day aware, so
+    'tomorrow close' on Dec 23 means Dec 24 13:00, not 16:00."""
+    base = now_et.replace(hour=0, minute=0, second=0, microsecond=0)
+    day = _add_trading_days(base, trading_days)
+    cm = config.session_close_min(day.date())
+    return day.replace(hour=cm // 60, minute=cm % 60, second=0, microsecond=0)
+
+
+def _trading_minutes_between(start: datetime, end: datetime) -> float:
+    """Trading minutes between two ET datetimes (session-aware, monotonic,
+    half-day and holiday aware)."""
+    if end <= start:
+        return 0.0
+    from datetime import timedelta
+    total = 0.0
+    cur = start
+    while cur.date() <= end.date():
+        if config.is_trading_day(cur.date()):
+            cm = config.session_close_min(cur.date())
+            open_dt = cur.replace(hour=9, minute=30, second=0, microsecond=0)
+            close_dt = cur.replace(hour=cm // 60, minute=cm % 60,
+                                   second=0, microsecond=0)
+            s = max(cur, open_dt)
+            e = min(end, close_dt)
+            if e > s:
+                total += (e - s).total_seconds() / 60.0
+        cur = (cur + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return total
+
+
+def compute_features(data: dict, horizon: dict) -> dict:
+    """Build the deterministic anchor numbers for the LLM briefing."""
+    q = data.get("quote", {})
+    vp = data.get("vol_proxies", {})
+    spot = q.get("last_price")
+    prev = q.get("previous_close")
+
+    feats: dict = {"horizon": horizon}
+    if spot is None:
+        return {"error": "no spot price available", "horizon": horizon}
+
+    # --- volatility source selection ---
+    # Prefer symbol-specific ATM IV (single stocks); for indices/ETFs use VIX1D
+    # (1-day) or VIX (30-day) as the vol anchor.
+    vol_annual = None
+    vol_source = None
+    is_index = horizon_symbol_is_index(data.get("symbol", ""))
+    if not is_index and data.get("atm_iv_pct"):
+        vol_annual = data["atm_iv_pct"]
+        vol_source = "ATM options IV (nearest expiry)"
+    elif vp.get("^VIX1D"):
+        vol_annual = vp["^VIX1D"]
+        vol_source = "VIX1D (1-day implied)"
+    elif vp.get("^VIX"):
+        vol_annual = vp["^VIX"]
+        vol_source = "VIX (30-day implied)"
+
+    horizon_trading_days = max(horizon["trading_days_ahead"], 1e-6)
+    sigma = None
+    if vol_annual:
+        # scale annualized vol to the horizon: sigma_hor = vol * sqrt(T_years)
+        sigma_pct = vol_annual * (horizon_trading_days / config.TRADING_DAYS_PER_YEAR) ** 0.5
+        # U-shaped intraday correction: windows concentrated on the open/close
+        # edges carry more variance than uniform scaling assumes (and midday
+        # windows less). Single-session windows only; factor 1.0 otherwise.
+        u_factor = horizon.get("intraday_factor") or 1.0
+        sigma_pct *= u_factor
+        sigma = round(sigma_pct, 3)
+
+    feats.update({
+        "spot": spot,
+        "previous_close": prev,
+        "day_open": q.get("open"),
+        "day_high": q.get("day_high"),
+        "day_low": q.get("day_low"),
+        "year_high": q.get("year_high"),
+        "year_low": q.get("year_low"),
+        "change_pct_from_prev_close": round((spot / prev - 1) * 100, 3) if prev else None,
+        "vol_annual_pct": round(vol_annual, 2) if vol_annual else None,
+        "vol_source": vol_source,
+        "horizon_sigma_pct": sigma,
+        "intraday_factor": horizon.get("intraday_factor", 1.0),
+        "vol_proxies": vp,
+        "atm_iv_pct": data.get("atm_iv_pct"),
+    })
+
+    # --- statistical bands around spot for the horizon ---
+    # eighty_five uses z=1.44 (the true 85% two-sided quantile) — never label
+    # a 1σ band as 85%; that under-covers by ~17 points.
+    if sigma:
+        z85 = 1.44
+        lo1 = spot * (1 - sigma / 100)
+        hi1 = spot * (1 + sigma / 100)
+        lo2 = spot * (1 - 2 * sigma / 100)
+        hi2 = spot * (1 + 2 * sigma / 100)
+        feats["bands"] = {
+            "one_sigma": [round(lo1, 2), round(hi1, 2)],
+            "eighty_five": [round(spot * (1 - z85 * sigma / 100), 2),
+                            round(spot * (1 + z85 * sigma / 100), 2)],
+            "two_sigma": [round(lo2, 2), round(hi2, 2)],
+        }
+
+    # --- drift prior: holiday/late-day sessions drift slightly; keep neutral ---
+    # (documented assumption; the LLM may override with news-based reasoning)
+    feats["position_in_day_range"] = (
+        round((spot - q["day_low"]) / (q["day_high"] - q["day_low"]), 2)
+        if q.get("day_high") and q.get("day_low") and q["day_high"] > q["day_low"]
+        else None
+    )
+
+    # --- 1-month trend context ---
+    closes = q.get("recent_closes_1mo") or []
+    if len(closes) >= 5:
+        feats["trend"] = {
+            "last": closes[-1],
+            "5d_ago": closes[-5],
+            "1mo_ago": closes[0],
+            "pct_5d": round((closes[-1] / closes[-5] - 1) * 100, 2),
+            "pct_1mo": round((closes[-1] / closes[0] - 1) * 100, 2),
+        }
+    return feats
+
+
+def horizon_symbol_is_index(symbol: str) -> bool:
+    s = symbol.upper()
+    return s.startswith("^") or s in config.INDEX_NAMES or s in ("SPX", "SPY", "QQQ", "XSP")

@@ -1,0 +1,11 @@
+# never bake secrets or host-platform artifacts into the image — the project
+# directory is bind-mounted at runtime, and .env is read from the mount
+.env
+.venv/
+.git/
+predictions/
+logs/
+tests/
+__pycache__/
+**/__pycache__/
+.pytest_cache/

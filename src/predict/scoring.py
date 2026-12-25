@@ -1,0 +1,384 @@
+"""Auto-scoring + calibration engine.
+
+On every analyze run (or via /api/score), expired predictions are scored
+against actual prices. Rolling stats (MAE, direction accuracy, band hit-rates,
+Brier score) are injected back into the LLM prompt so the system corrects its
+own systematic errors over time.
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+
+from zoneinfo import ZoneInfo
+
+from . import config, quality
+
+ET = ZoneInfo("America/New_York")
+SCORECARD = config.DATA_DIR / "scorecard.json"
+
+
+# ---------------------------------------------------------------- actuals
+
+def actual_price_at(symbol: str, target: datetime) -> tuple[float | None, str]:
+    """Best-effort actual price at target time. Tries direct feed, then bridge."""
+    h = quality.minute_bars(symbol, period="1d")
+    if h is not None and not h.empty:
+        from datetime import timedelta
+        cand = h[h.index <= target + timedelta(minutes=1)]
+        if not cand.empty and (target - cand.index[-1]) <= timedelta(minutes=10):
+            return round(float(cand.Close.iloc[-1]), 2), "direct feed"
+    # feed lagging or missing -> bridge
+    price, method = quality.bridged_price(symbol, target)
+    if price is not None:
+        return price, method or "bridge"
+    # last resort: latest close if target is in the past and feed is stale
+    if h is not None and not h.empty:
+        return round(float(h.Close.iloc[-1]), 2), "latest available (approximate)"
+    return None, "unavailable"
+
+
+# ---------------------------------------------------------------- scoring
+
+def score_record(rec: dict) -> dict | None:
+    """Score one stored prediction record. Returns score dict or None if not yet due."""
+    hz = rec.get("horizon", {})
+    target_s = hz.get("target_et")
+    if not target_s:
+        return None
+    target = datetime.fromisoformat(target_s)
+    now = datetime.now(ET)
+    if now < target:
+        return None  # not due yet
+
+    pred = rec.get("prediction") or {}
+    spot = (rec.get("snapshot_at_analysis") or {}).get("spot")
+    if spot is None:
+        return None
+
+    actual, method = actual_price_at(rec["symbol"], target)
+    if actual is None:
+        return {"error": f"actual price unavailable ({method})"}
+
+    score = {
+        "symbol": rec["symbol"],
+        "horizon": hz.get("label"),
+        "horizon_tmin": hz.get("trading_minutes_ahead"),
+        "target_et": target_s,
+        "actual": actual,
+        "actual_method": method,
+        "spot_at_analysis": spot,
+        "scored_at": now.isoformat(timespec="seconds"),
+    }
+
+    pp = pred.get("point_prediction")
+    if pp:
+        score["point_error"] = round(pp - actual, 2)
+        score["point_error_pct"] = round((pp / actual - 1) * 100, 3)
+        score["point_hit"] = abs(pp - actual) <= 0.005 * actual  # within 0.5%
+        # signed residual: positive = we over-predicted. Used for bias correction.
+        score["residual_pct"] = round((pp / actual - 1) * 100, 3)
+
+    # naive baseline: "predict today's spot" — the bar any model must beat
+    score["naive_error_pct"] = round((spot / actual - 1) * 100, 3)
+    score["naive_hit"] = score["point_hit"]  # naive rarely hits 0.5% but recorded for symmetry
+
+    r85 = pred.get("range_85")
+    if r85 and len(r85) == 2:
+        score["in_85"] = bool(r85[0] <= actual <= r85[1])
+
+    mr = pred.get("max_range")
+    if mr and len(mr) == 2:
+        score["in_max"] = bool(mr[0] <= actual <= mr[1])
+
+    # counterfactual trade P&L for the grade: what the lean would have netted
+    # per contract to the target under the endpoint rule (TP crossed -> TP,
+    # SL crossed -> SL, else held to the time stop), net of round-trip cost.
+    # Calibration feedback in P&L, not just in band containment — the line a
+    # trader actually reads.
+    sig = rec.get("options_signal") or {}
+    prem = sig.get("premium_x100")
+    if sig.get("side") and spot and actual and prem:
+        sign = 1 if str(sig.get("side")).lower() == "call" else -1
+        pts = (actual - spot) * sign
+        exit_tag = "target"
+        tp, sl = sig.get("exit_target"), sig.get("exit_stop")
+        if tp is not None and (actual - tp) * sign >= 0:
+            pts, exit_tag = abs(tp - spot), "tp"
+        elif sl is not None and (actual - sl) * sign <= 0:
+            pts, exit_tag = -abs(spot - sl), "sl"
+        score["lean_side"] = sig.get("side")
+        score["lean_exit"] = exit_tag
+        score["lean_pnl_usd"] = round(
+            pts * 100 - prem * (1 + sig.get("cost_pct", 20.0) / 100.0))
+
+    direction = pred.get("direction")
+    if direction and spot:
+        move_pct = (actual / spot - 1.0) * 100.0
+        # deadband: a sub-±0.05% tape is FLAT, not a direction. Stored on the
+        # entry so the message can explain a dir ✗ on a 2-cent move as a
+        # non-move instead of implying the sign was wrong.
+        actual_dir = ("up" if move_pct > 0.05
+                      else "down" if move_pct < -0.05 else "flat")
+        score["actual_dir"] = actual_dir
+        if direction == "flat":
+            # a flat call is right when the market genuinely didn't move
+            score["direction_hit"] = abs(move_pct) < 0.1
+        else:
+            score["direction_hit"] = bool(direction == actual_dir)
+
+    prob_up = pred.get("prob_up")
+    if prob_up is not None:
+        actual_up = 1.0 if actual > spot else 0.0
+        score["brier"] = round((float(prob_up) - actual_up) ** 2, 4)
+        # paired comparison for the α auto-tuner: when this prediction was
+        # stabilized, the raw sampled prob is kept — grading BOTH against
+        # the same outcome is exactly the signal the tuner learns from
+        raw_p = pred.get("prob_up_raw")
+        if raw_p is not None:
+            score["prob_up_raw"] = float(raw_p)
+            score["brier_raw"] = round((float(raw_p) - actual_up) ** 2, 4)
+            score["alpha_used"] = (rec.get("prob_stabilization") or {}).get("alpha")
+
+    return score
+
+
+def score_all() -> list[dict]:
+    """Score every expired, unscored prediction file, then self-heal:
+    each new score is diagnosed (why the error) and fed to the adaptive
+    controller (correct the parameters). Writes scorecards + adaptive state."""
+    from . import adaptive, diagnose
+
+    results = []
+    existing = load_scorecard()
+    # key includes created_at: two predictions for the same (symbol, target) —
+    # e.g. a manual analyze and an automated one — are BOTH graded
+    by_key = {(e.get("symbol"), e.get("target_et"), e.get("created_at")): e for e in existing}
+    scored_keys = set(by_key)
+    # legacy entries (scored before created_at was part of the key) match by
+    # (symbol, target) alone, so old predictions are never re-scored
+    legacy_keys = {(e.get("symbol"), e.get("target_et")) for e in existing if not e.get("created_at")}
+    backfilled = False
+    for f in sorted(config.DATA_DIR.glob("*.json")):
+        if f.name in ("scorecard.json", "adaptive_state.json", "settings.json",
+                      "watchlist.json", "paper_positions.json", "tuning_state.json"):
+            continue
+        try:
+            rec = json.loads(f.read_text())
+        except Exception:
+            continue
+        key = (rec.get("symbol"), (rec.get("horizon") or {}).get("target_et"),
+               rec.get("created_at"))
+        sym_tgt = (key[0], key[1])
+
+        # reset integrity: a manual calibration reset means a clean evidence
+        # base. Without this skip, the next pass re-grades the archived
+        # records and the controller silently re-learns the parameters the
+        # reset was meant to discard (happened 2026-12-23 17:47).
+        try:
+            from . import adaptive as _adaptive
+            _ep = _adaptive.reset_epoch(key[0])
+            if _ep:
+                _e = datetime.fromisoformat(_ep)
+                _c = datetime.fromisoformat(rec.get("created_at") or "")
+                if _c.tzinfo is None and _e.tzinfo is not None:
+                    _c = _c.replace(tzinfo=_e.tzinfo)
+                if _c < _e:
+                    continue
+        except Exception:
+            pass
+
+        # backfill: predictions graded BEFORE the self-healing controller existed
+        # get fed to it once, using context recovered from the original record
+        entry = by_key.get(key)
+        if entry is not None and "self_healing" not in entry:
+            entry["_prob_up"] = (rec.get("prediction") or {}).get("prob_up")
+            entry["_pred_sigma_pct"] = ((rec.get("snapshot_at_analysis") or {}).get("sigma_pct")
+                                        or (rec.get("features") or {}).get("horizon_sigma_pct"))
+            try:
+                entry["self_healing"] = adaptive.update(entry) or {"backfilled": True}
+                backfilled = True
+            except Exception:
+                entry["self_healing"] = {}
+            entry.pop("_prob_up", None)
+            entry.pop("_pred_sigma_pct", None)
+
+        if key in scored_keys or (sym_tgt in legacy_keys and not any(
+                e.get("created_at") and (e.get("symbol"), e.get("target_et")) == sym_tgt
+                for e in existing)):
+            # already graded under this exact key, or graded under the legacy key
+            continue
+        try:
+            s = score_record(rec)
+        except Exception as e:
+            s = {"error": str(e)}
+        if s and "error" not in s:
+            s["created_at"] = rec.get("created_at")
+            # context the adaptive layer + diagnosis need from the original record
+            s["_prob_up"] = (rec.get("prediction") or {}).get("prob_up")
+            s["_pred_sigma_pct"] = ((rec.get("snapshot_at_analysis") or {}).get("sigma_pct")
+                                    or (rec.get("features") or {}).get("horizon_sigma_pct"))
+            # 1) diagnose WHY (audit trail; stays in scorecard for review)
+            try:
+                s["diagnosis"] = diagnose.diagnose(s, rec)
+            except Exception:
+                s["diagnosis"] = []
+            # 2) heal: one bounded update step per scored prediction — but
+            #    approximate grades (bridge/latest-available) are diagnosis-only;
+            #    feeding them to the controller would teach it noise
+            approximate = "approximate" in (s.get("actual_method") or "")
+            if approximate:
+                s["self_healing"] = {"skipped": "approximate actual — not fed to controller"}
+            else:
+                try:
+                    s["self_healing"] = adaptive.update(s)
+                except Exception:
+                    s["self_healing"] = {}
+                # α auto-tuner: same exactness rule — paired Briers from
+                # stabilized predictions steer the stabilizer's trust param
+                try:
+                    from . import tuning
+                    tchg = tuning.update_from_score(s)
+                    if tchg:
+                        s["alpha_tuning"] = tchg
+                except Exception:
+                    pass
+            s.pop("_prob_up", None)
+            s.pop("_pred_sigma_pct", None)
+            existing.append(s)
+            results.append(s)
+    if results or backfilled:
+        SCORECARD.write_text(json.dumps(existing, indent=2))
+    return results
+
+
+def load_scorecard() -> list:
+    try:
+        return json.loads(SCORECARD.read_text())
+    except Exception:
+        return []
+
+
+# ---------------------------------------------------------------- calibration stats
+
+def calibration_stats(min_samples: int = 3) -> dict:
+    """Rolling accuracy stats + suggested corrections for the prompt."""
+    entries = [e for e in load_scorecard() if "error" not in e]
+    if len(entries) < min_samples:
+        return {"n": len(entries), "note": f"insufficient scored samples (<{min_samples})"}
+
+    def rate(key):
+        vals = [e[key] for e in entries if key in e]
+        return (round(sum(vals) / len(vals), 3), len(vals)) if vals else (None, 0)
+
+    point_errs = [abs(e["point_error_pct"]) for e in entries if "point_error_pct" in e]
+    mae = round(sum(point_errs) / len(point_errs), 3) if point_errs else None
+    naive_errs = [abs(e["naive_error_pct"]) for e in entries if "naive_error_pct" in e]
+    naive_mae = round(sum(naive_errs) / len(naive_errs), 3) if naive_errs else None
+    # skill vs naive baseline: >0 means we beat "predict spot"; this is THE trust meter
+    skill = round(1 - mae / naive_mae, 3) if (mae is not None and naive_mae) else None
+    dir_hit, n_dir = rate("direction_hit")
+    in85, n85 = rate("in_85")
+    in_max, n_max = rate("in_max")
+    point_hit, n_ph = rate("point_hit")
+    briers = [e["brier"] for e in entries if "brier" in e]
+    brier = round(sum(briers) / len(briers), 3) if briers else None
+
+    # suggested corrections
+    hints = []
+    if in85 is not None and n85 >= 5:
+        if in85 < 0.75:
+            hints.append(f"85% bands only hit {in85:.0%} — widen ranges by ~25%")
+        elif in85 > 0.95 and n85 >= 8:
+            hints.append(f"85% bands hit {in85:.0%} — ranges may be too wide; tighten ~10%")
+    if dir_hit is not None and n_dir >= 5 and dir_hit < 0.55:
+        hints.append(f"direction accuracy {dir_hit:.0%} is coin-flip — reduce directional confidence, lean flat")
+    if skill is not None:
+        if skill < 0:
+            hints.append(f"MAE worse than naive 'predict spot' baseline (skill {skill:+.0%}) — defer more heavily to spot/vol anchors")
+        elif skill > 0.15:
+            hints.append(f"beating naive baseline by {skill:.0%} — signal is real, keep current methodology")
+
+    return {
+        "n": len(entries),
+        "mae_pct": mae,
+        "naive_mae_pct": naive_mae,
+        "skill_vs_naive": skill,
+        "direction_accuracy": dir_hit,
+        "band85_hit_rate": in85,
+        "maxrange_hit_rate": in_max,
+        "point_hit_rate_0.5pct": point_hit,
+        "mean_brier": brier,
+        "correction_hints": hints,
+        "recent": entries[-5:],
+        "trend": _trend(entries),
+    }
+
+
+TREND_WINDOW = 8  # graded grades per window: recent vs the one before it
+
+
+def _trend(entries: list[dict]) -> dict:
+    """Rolling improvement meter: cumulative stats cannot show whether the
+    tool is getting BETTER — they only average. Compare the last W grades
+    against the W before (chronological scorecard order) on the two metrics
+    that matter: Brier (probability honesty) and direction hit rate."""
+    W = TREND_WINDOW
+
+    def window_stats(ws):
+        if not ws:
+            return None
+
+        def rate(key):
+            vals = [e[key] for e in ws if key in e]
+            return round(sum(vals) / len(vals), 3) if vals else None
+
+        errs = [abs(e["point_error_pct"]) for e in ws if "point_error_pct" in e]
+        brs = [e["brier"] for e in ws if "brier" in e]
+        return {"n": len(ws), "dir": rate("direction_hit"), "band": rate("in_85"),
+                "brier": round(sum(brs) / len(brs), 3) if brs else None,
+                "mae": round(sum(errs) / len(errs), 3) if errs else None}
+
+    recent = window_stats(entries[-W:])
+    prior = window_stats(entries[-2 * W:-W])
+    t = {"window": W, "recent": recent, "prior": prior, "direction": None}
+    if recent and prior:
+        votes = 0
+        if recent["brier"] is not None and prior["brier"] is not None:
+            votes += 1 if recent["brier"] < prior["brier"] else -1 if recent["brier"] > prior["brier"] else 0
+        if recent["dir"] is not None and prior["dir"] is not None:
+            votes += 1 if recent["dir"] > prior["dir"] else -1 if recent["dir"] < prior["dir"] else 0
+        t["direction"] = "improving" if votes > 0 else "degrading" if votes < 0 else "flat"
+    return t
+
+
+# ---------------------------------------------------------------- residual bias correction
+
+def bias_correction(symbol: str, horizon_tmin: float | None) -> tuple[float, int] | None:
+    """Learned systematic bias for (symbol, horizon bucket) from scored history.
+
+    Returns (mean_signed_residual_pct, n_samples) or None if insufficient data.
+    A positive residual means we historically OVER-predict; the caller subtracts it.
+    Horizon buckets keep the estimate stable: <=60min, <=1day, <=1week, longer.
+    """
+    def bucket(t):
+        if t is None:
+            return "other"
+        if t <= 60:
+            return "intraday_short"
+        if t <= 390:
+            return "intraday"
+        if t <= 390 * 5:
+            return "weekly"
+        return "longer"
+
+    b = bucket(horizon_tmin)
+    residuals = [
+        e["residual_pct"] for e in load_scorecard()
+        if e.get("symbol") == symbol
+        and "residual_pct" in e
+        and bucket(e.get("horizon_tmin")) == b
+    ]
+    if len(residuals) < 5:
+        return None
+    return round(sum(residuals) / len(residuals), 4), len(residuals)

@@ -1,0 +1,444 @@
+"""Options signal layer tests: CALL/PUT/SKIP verdicts, the BSM premium math,
+the paper-position open/grade cycle, and the settings float whitelist."""
+import json
+from datetime import datetime, timedelta
+
+import pytest
+
+from predict import options, scoring, settings
+
+
+@pytest.fixture(autouse=True)
+def _no_network_rv(monkeypatch):
+    """The 🎯 message's pre-trade vol line reads the 1-min tape; tests must not
+    hit the network for it. RV presence is pinned in test_quality_bridge."""
+    from predict import quality
+    monkeypatch.setattr(quality, "realized_vol_pct", lambda s: (None, None))
+
+
+@pytest.fixture
+def settings_file(tmp_path, monkeypatch):
+    p = tmp_path / "settings.json"
+    monkeypatch.setattr(settings, "SETTINGS_FILE", p)
+    return p
+
+
+@pytest.fixture
+def paper_file(tmp_path, monkeypatch):
+    p = tmp_path / "paper_positions.json"
+    monkeypatch.setattr(options, "PAPER_FILE", p)
+    return p
+
+
+def _rec(prob=0.62, spot=735.0, sigma=0.30, vix1d=15.0, burst=False,
+         tmin=30, created="2026-12-24T10:00:00",
+         target="2026-12-24T10:30:00-05:00"):
+    return {
+        "symbol": "^XSP",
+        "created_at": created,
+        "horizon": {"label": "in 30 min", "target_et": target,
+                    "trading_minutes_ahead": tmin},
+        "snapshot_at_analysis": {"spot": spot, "sigma_pct": sigma},
+        "prediction": {"point_prediction": round(spot * 1.001, 2),
+                       "direction": "up", "prob_up": prob,
+                       "range_85": [round(spot * 0.997, 2), round(spot * 1.003, 2)]},
+        "features": {"vol_proxies": {"^VIX1D": vix1d, "^TNX": 4.3}},
+        "news_velocity": {"burst": burst, "verdict": "burst" if burst else "calm"},
+    }
+
+
+# ---------------------------------------------------------------- verdicts
+
+def test_evaluate_call(settings_file):
+    sig = options.evaluate(_rec(prob=0.62))
+    assert sig["action"] == "CALL" and sig["side"] == "CALL"
+    assert sig["premium"] > 0 and sig["strike"] == 735
+
+
+def test_evaluate_put(settings_file):
+    sig = options.evaluate(_rec(prob=0.35))
+    assert sig["action"] == "PUT" and sig["side"] == "PUT"
+
+
+def test_evaluate_skip_coinflip(settings_file):
+    sig = options.evaluate(_rec(prob=0.50))
+    assert sig["action"] == "SKIP"
+    assert any("coin flip" in r for r in sig["reasons"])
+
+
+def test_coinflip_lean_follows_prob(settings_file):
+    """Inside the coin-flip band the stored lean must mean something: follow
+    P(up), never the "call" default — a 0.45 labeled "lean CALL" contradicts
+    the message's own coin-flip reason. (Refinement 1: the lean lives in the
+    DATA for the scored counterfactual, but is never PRINTED as a lean — a
+    side that flips within minutes is noise inviting an override.)"""
+    assert options.evaluate(_rec(prob=0.45))["side"] == "PUT"
+    assert options.evaluate(_rec(prob=0.55))["side"] == "CALL"
+    assert options.evaluate(_rec(prob=0.62))["side"] == "CALL"
+    assert options.evaluate(_rec(prob=0.35))["side"] == "PUT"
+    # the message shows the PRICE OF OVERRIDING instead of a lean side
+    line = options.verdict_line(_rec(prob=0.45))
+    assert "lean" not in line.lower()
+    assert "overriding" in line and "/ct at risk" in line
+
+
+def test_evaluate_skip_small_move(settings_file):
+    sig = options.evaluate(_rec(prob=0.70, sigma=0.05))
+    assert sig["action"] == "SKIP"
+    assert any("cost floor" in r for r in sig["reasons"])
+
+
+def test_evaluate_skip_iv_spike(settings_file):
+    sig = options.evaluate(_rec(prob=0.70, vix1d=40))
+    assert sig["action"] == "SKIP"
+    assert any("IV spike" in r for r in sig["reasons"])
+
+
+def test_evaluate_skip_news_burst(settings_file):
+    sig = options.evaluate(_rec(prob=0.70, burst=True))
+    assert sig["action"] == "SKIP"
+    assert any("burst" in r for r in sig["reasons"])
+
+
+def test_evaluate_disabled(settings_file):
+    settings.save({"options": {"enabled": False}})
+    assert options.evaluate(_rec(prob=0.70)) is None
+    assert options.enabled() is False
+
+
+def test_verdict_line_formats(settings_file):
+    call = options.verdict_line(_rec(prob=0.62))
+    assert "CALL" in call and "~$" in call
+    skip = options.verdict_line(_rec(prob=0.50))
+    assert "SKIP" in skip and "coin flip" in skip
+    settings.save({"options": {"enabled": False}})
+    assert options.verdict_line(_rec()) == ""
+
+
+# ---------------------------------------------------------------- exit plan
+
+def test_evaluate_exit_levels_call(settings_file):
+    sig = options.evaluate(_rec(prob=0.62, spot=735.0, sigma=0.30))
+    # take-profit = 1 sigma favorable (735 * 0.30% = 2.205 pts)
+    assert sig["exit_target"] == pytest.approx(737.21, abs=0.01)
+    # stop = 0.4 sigma adverse (~88% of premium at delta 0.5)
+    assert sig["exit_stop"] == pytest.approx(734.12, abs=0.01)
+    assert sig["exit_stop"] < 735.0 < sig["exit_target"]
+
+
+def test_evaluate_exit_levels_put(settings_file):
+    sig = options.evaluate(_rec(prob=0.35, spot=735.0, sigma=0.30))
+    assert sig["exit_target"] == pytest.approx(732.79, abs=0.01)  # below spot
+    assert sig["exit_stop"] == pytest.approx(735.88, abs=0.01)    # above spot
+    assert sig["exit_stop"] > 735.0 > sig["exit_target"]
+
+
+def test_verdict_line_has_exit_plan(settings_file):
+    line = options.verdict_line(_rec(prob=0.62))
+    assert "take-profit" in line and "cut" in line
+
+
+def test_maybe_open_stores_exit_plan(settings_file, paper_file):
+    pos = options.maybe_open(_rec(prob=0.62))
+    assert pos and pos["exit_target"] and pos["exit_stop"]
+    assert pos["sigma_pct"] == 0.30 and pos["minutes_ahead"] == 30
+
+
+def _open_call(monkeypatch, exit_price, method="direct feed"):
+    """Open a CALL paper position and stub the live-price feed."""
+    options.maybe_open(_rec(prob=0.62))
+    monkeypatch.setattr(scoring, "actual_price_at",
+                        lambda sym, target: (exit_price, method))
+    return datetime(2026, 12, 24, 10, 15, tzinfo=options.ET)  # 15m before target
+
+
+def test_check_exits_take_profit(settings_file, paper_file, monkeypatch):
+    now = _open_call(monkeypatch, 737.5)  # >= TP 737.21
+    closed = options.check_exits(now)
+    assert len(closed) == 1
+    c = closed[0]
+    assert c["status"] == "closed" and c["exit_reason"] == "TAKE_PROFIT"
+    assert c["actual"] == 737.5 and c["mark"] > 0
+    assert c["ret_pct"] > 50  # 1-sigma favorable move, friction only
+
+
+def test_check_exits_stopped(settings_file, paper_file, monkeypatch):
+    now = _open_call(monkeypatch, 734.0)  # <= stop 734.12
+    closed = options.check_exits(now)
+    assert len(closed) == 1
+    c = closed[0]
+    assert c["exit_reason"] == "STOPPED"
+    assert c["mark"] < c["premium"]      # thesis gone: worth far less
+    assert c["ret_pct"] < -50
+
+
+def test_check_exits_holds_between_levels(settings_file, paper_file, monkeypatch):
+    now = _open_call(monkeypatch, 735.5)  # between stop and TP
+    assert options.check_exits(now) == []
+    assert options.stats()["open"] == 1
+
+
+def test_check_exits_rejects_stale_print(settings_file, paper_file, monkeypatch):
+    # price above TP but the feed is a stale last-resort print -> do not act
+    now = _open_call(monkeypatch, 738.0, method="latest available (approximate)")
+    assert options.check_exits(now) == []
+    assert options.stats()["open"] == 1
+
+
+# ------------------------------------------------- position-aware guards
+# (the Dec-23 flip-flop: CALL 12:14 -> PUT 12:36 -> CALL 12:37 on a tape
+#  that only ever went up. P(up) wobbled 0.62 -> 0.40(low conf) -> 0.70 on
+#  identical information — noise must not reverse a live bet.)
+
+_FAR = "2099-01-02T16:00:00-05:00"  # time-proof: position never "matured"
+
+
+def _call_pos(created="2026-12-23T12:14:36"):
+    return {"symbol": "^XSP", "side": "CALL", "status": "open",
+            "created_at": created, "target_et": _FAR}
+
+
+def test_flip_guard_blocks_borderline_reversal(settings_file):
+    # the exact 12:36 case: P(up) 0.40 sits ON the PUT threshold while a
+    # CALL is open — reversal needs 0.40 - 0.10 = 0.30
+    sig = options.evaluate(_rec(prob=0.40), open_pos=_call_pos())
+    assert sig["action"] == "SKIP"
+    assert any("flip guard" in r and "0.30" in r for r in sig["reasons"])
+
+
+def test_flip_guard_allows_decisive_reversal(settings_file):
+    sig = options.evaluate(_rec(prob=0.25), open_pos=_call_pos())
+    assert sig["action"] == "PUT" and not sig.get("hold_since")
+
+
+def test_flip_guard_call_reversal_needs_margin(settings_file):
+    put_pos = {"symbol": "^XSP", "side": "PUT", "status": "open",
+               "created_at": "2026-12-23T12:00:00", "target_et": _FAR}
+    weak = options.evaluate(_rec(prob=0.65), open_pos=put_pos)
+    assert weak["action"] == "SKIP"       # needs >= 0.60 + 0.10 = 0.70
+    strong = options.evaluate(_rec(prob=0.75), open_pos=put_pos)
+    assert strong["action"] == "CALL"
+
+
+def test_same_direction_is_hold(settings_file):
+    sig = options.evaluate(_rec(prob=0.70), open_pos=_call_pos())
+    assert sig["action"] == "CALL" and sig["hold_since"] == "12:14"
+    assert "hold" in options.verdict_line(
+        {**_rec(prob=0.70), "options_signal": sig})
+
+
+def test_maybe_open_no_duplicate_and_no_borderline_flip(settings_file,
+                                                        paper_file):
+    # open CALL on disk (far-future target so it stays "open" for the test)
+    first = options.maybe_open(_rec(prob=0.62, created="2026-12-23T12:14:36",
+                                    target=_FAR))
+    assert first and options.stats()["open"] == 1
+    # same-direction repeat -> hold, no second position
+    assert options.maybe_open(_rec(prob=0.70, created="2026-12-23T12:37:46",
+                                   target=_FAR)) is None
+    # borderline opposite -> flip guard, no position
+    assert options.maybe_open(_rec(prob=0.40, created="2026-12-23T12:36:52",
+                                   target=_FAR)) is None
+    assert options.stats()["open"] == 1
+    # decisive opposite -> reversal allowed
+    assert options.maybe_open(_rec(prob=0.25, created="2026-12-23T13:00:00",
+                                   target=_FAR)) is not None
+    assert options.stats()["open"] == 2
+
+
+def test_open_position_ignores_matured(settings_file, paper_file):
+    # a position past its target must not veto new signals (late grade)
+    options.maybe_open(_rec(prob=0.62, created="2026-12-23T12:14:36",
+                            target="2026-12-23T16:00:00-05:00"))
+    assert options._open_position("^XSP") is None
+
+
+def test_fmt_prediction_shows_expected_move(settings_file):
+    """The options-relevant number (1-sigma move, % AND points) must be in
+    the 🎯 message — the 85% band alone is a containment bound, not a
+    tradeable range."""
+    from predict import telegram
+    msg = telegram.fmt_prediction(_rec(prob=0.62))
+    # spot 735.0, sigma 0.30% -> corridor [732.8, 737.2] ±2.2 pts
+    assert "1σ" in msg and "±2.2" in msg and "tradeable" in msg
+    # direction promoted to its own line with the prob
+    assert "UP" in msg and "P(up)" in msg
+
+
+def test_tradeable_tag_follows_verdict(settings_file):
+    """The 1σ corridor is a bound, not advice: the tag must follow the verdict,
+    or SKIP sits under its own contradiction (observed in the field)."""
+    from predict import telegram
+    assert "← tradeable" in telegram.fmt_prediction(_rec(prob=0.62), stats={})
+    assert "tradeable" not in telegram.fmt_prediction(_rec(prob=0.50), stats={})
+
+
+def test_verdict_line_theta_and_cost_dollars(settings_file):
+    """Options-legibility: theta burn in $/ct/hr (the 30-min tenor killer),
+    cost in dollars not an abstract percent, and the model-prem caveat."""
+    line = options.verdict_line(_rec(prob=0.62))
+    assert "θ" in line and "$/ct/hr" in line
+    assert "cost ~$" in line and "model — verify bid/ask" in line
+
+
+def test_vol_line_shows_implied_vs_proxy(settings_file):
+    from predict import telegram
+    msg = telegram.fmt_prediction(_rec(prob=0.62, sigma=0.30), stats={})
+    vol = [l for l in msg.splitlines() if l.startswith("vol (ann)")][0]
+    # 0.30% over 30 trading min -> ~17% annualized; ^VIX1D proxy from _rec
+    assert "implied ~17%" in vol and "^VIX1D 15%" in vol and "RV" not in vol
+
+
+def test_fmt_prediction_header_says_clock_once(settings_file):
+    """Close labels already name the clock ("today's close (13:00 ET)") — the
+    header must not repeat it; intraday labels get the target appended and no
+    countdown (label "in 30 min" + "(in 28m)" reads as noise)."""
+    from predict import telegram
+    rec = _rec(prob=0.62)
+    rec["horizon"]["label"] = "today's close (13:00 ET)"
+    rec["horizon"]["target_et"] = "2026-12-24T13:00:00-05:00"
+    head = telegram.fmt_prediction(rec, stats={}).splitlines()[0]
+    assert head.count("13:00") == 1 and "—" not in head
+    head2 = telegram.fmt_prediction(_rec(prob=0.62), stats={}).splitlines()[0]
+    assert "in 30 min" in head2 and "→ 10:30 ET" in head2
+
+
+def test_fmt_prediction_dollar_per_contract(settings_file):
+    """Small-account contract: verdict line must print the exit plan in
+    $/contract (points x100), CALL side positive from spot to TP."""
+    from predict import telegram
+    msg = telegram.fmt_prediction(_rec(prob=0.62, spot=735.0, sigma=0.30))
+    # TP = 737.21 (+2.21 pts -> ~+$221/ct), stop 734.12 (-0.88 -> ~$88/ct)
+    assert "+$2" in msg and "/ct" in msg
+    assert "take-profit" in msg and "cut" in msg
+
+
+# ---------------------------------------------------------------- premium math
+
+def test_bsm_atm_identity_and_parity():
+    # ATM identity: premium ~ 0.4 x S x sigma_period for short horizons
+    spot, sigma_pct, tmin = 735.0, 0.30, 30
+    prem = options.est_premium(spot, sigma_pct, tmin, "call")
+    assert abs(prem - 0.4 * spot * sigma_pct / 100) < 0.15 * prem
+    # put-call parity: C - P = S - K e^{-rT}
+    t_years = tmin / (390 * 252)
+    sigma_annual = (sigma_pct / 100) / (t_years ** 0.5)
+    c = options.bsm(spot, spot, t_years, sigma_annual, 0.043, "call")
+    p = options.bsm(spot, spot, t_years, sigma_annual, 0.043, "put")
+    assert abs((c - p) - (spot - spot * 2.718281828 ** (-0.043 * t_years))) < 0.01
+
+
+def test_est_premium_guards():
+    assert options.est_premium(0, 0.3, 30, "call") == 0.0
+    assert options.est_premium(735, None, 30, "call") == 0.0
+    assert options.est_premium(735, 0.3, 0, "call") == 0.0
+
+
+# ---------------------------------------------------------------- paper loop
+
+def test_paper_open_idempotent_and_grade_cycle(settings_file, paper_file,
+                                               monkeypatch):
+    rec = _rec(prob=0.65)
+    pos = options.maybe_open(rec, "predictions/x.json")
+    assert pos and pos["status"] == "open" and pos["side"] == "CALL"
+    # same prediction again -> no duplicate
+    assert options.maybe_open(rec, "predictions/x.json") is None
+    # SKIP verdicts never open
+    assert options.maybe_open(_rec(prob=0.50), "predictions/y.json") is None
+
+    # grade when the target passes: fake actuals
+    monkeypatch.setattr(scoring, "actual_price_at",
+                        lambda sym, tgt: (737.5, "test"))
+    future = datetime.fromisoformat(rec["horizon"]["target_et"]) + timedelta(minutes=1)
+    closed = options.grade_open(now=future)
+    assert len(closed) == 1
+    c = closed[0]
+    assert c["status"] == "closed" and c["actual"] == 737.5
+    # settle = 737.5 - 735 = 2.5; cost = prem * 1.2; pnl > 0 on this move
+    assert c["settle"] == 2.5 and c["pnl"] > 0 and c["ret_pct"] > 0
+    st = options.stats()
+    assert st["closed"] == 1 and st["wins"] == 1 and st["win_rate"] == 1.0
+
+    # losing side: PUT that goes the wrong way -> total premium loss
+    rec2 = _rec(prob=0.30, created="2026-12-24T11:00:00",
+                target="2026-12-24T11:30:00-05:00")
+    pos2 = options.maybe_open(rec2, "predictions/z.json")
+    assert pos2["side"] == "PUT"
+    monkeypatch.setattr(scoring, "actual_price_at", lambda sym, tgt: (737.5, "test"))
+    future2 = datetime.fromisoformat(rec2["horizon"]["target_et"]) + timedelta(minutes=1)
+    closed2 = options.grade_open(now=future2)
+    assert len(closed2) == 1 and closed2[0]["ret_pct"] == -100.0
+
+    # not yet matured -> nothing closes
+    monkeypatch.setattr(scoring, "actual_price_at", lambda sym, tgt: (737.5, "test"))
+    early = datetime(2026, 12, 24, 9, 0, tzinfo=options.ET)
+    assert options.grade_open(now=early) == []
+
+    # actual unavailable -> position stays open for a later pass
+    options.maybe_open(_rec(prob=0.65, created="2026-12-24T12:00:00",
+                            target="2026-12-24T12:30:00-05:00"), "predictions/w.json")
+    monkeypatch.setattr(scoring, "actual_price_at", lambda sym, tgt: (None, "no bar"))
+    future3 = datetime.fromisoformat("2026-12-24T12:31:00-05:00")
+    assert options.grade_open(now=future3) == []
+    assert options.stats()["open"] >= 1
+
+
+def test_paper_reset(settings_file, paper_file):
+    options.maybe_open(_rec(prob=0.65), "predictions/x.json")
+    assert options.stats()["open"] == 1
+    options.reset_paper()
+    assert options.stats()["open"] == 0
+
+
+# ---------------------------------------------------------------- settings floats
+
+def test_options_float_whitelist(settings_file):
+    settings.save({"options": {"min_move_pct": 0.2, "call_min_prob": 1,
+                               "enabled": False, "bogus": 1}})
+    st = settings.load()
+    assert st["options"]["min_move_pct"] == 0.2
+    assert st["options"]["call_min_prob"] == 1.0  # int coerced to float
+    assert st["options"]["enabled"] is False
+    assert "bogus" not in st["options"]
+    # wrong types ignored
+    settings.save({"options": {"min_move_pct": "abc", "enabled": 1.5}})
+    st2 = settings.load()
+    assert st2["options"]["min_move_pct"] == 0.2  # unchanged
+    assert st2["options"]["enabled"] is False     # 1.5 is not a bool -> ignored
+
+
+# ------------------------------------------------- scheduled-event gate (CPI/NFP/FOMC)
+
+def _cpi_rec(prob=0.70, created="2027-01-13T08:00:00",
+             target="2027-01-13T08:30:00-05:00"):
+    """A confident CALL sitting inside the CPI IV window."""
+    return _rec(prob=prob, created=created, target=target, tmin=30)
+
+
+def test_evaluate_skip_scheduled_event(settings_file):
+    sig = options.evaluate(_cpi_rec())
+    assert sig["action"] == "SKIP"
+    assert any("scheduled CPI" in r for r in sig["reasons"])
+    assert sig["event"] and sig["event"]["kind"] == "data"
+
+
+def test_evaluate_same_side_hold_survives_event_window(settings_file):
+    # a position already on keeps being managed — the gate blocks NEW risk
+    open_pos = {"side": "CALL", "created_at": "2027-01-13T07:30:00"}
+    sig = options.evaluate(_cpi_rec(), open_pos=open_pos)
+    assert sig["action"] == "CALL"
+    assert sig["hold_since"] == "07:30"
+
+
+def test_evaluate_flip_blocked_inside_event_window(settings_file):
+    # reversal = new entry: even a decisive read cannot open it into the print
+    open_pos = {"side": "PUT", "created_at": "2027-01-13T07:00:00"}
+    sig = options.evaluate(_cpi_rec(prob=0.85), open_pos=open_pos)
+    assert sig["action"] == "SKIP"
+    assert any("scheduled CPI" in r for r in sig["reasons"])
+
+
+def test_evaluate_clear_horizon_unaffected(settings_file):
+    sig = options.evaluate(_rec())  # default 10:00 -> 10:30, no event
+    assert sig["action"] == "CALL"
+    assert sig["event"] is None

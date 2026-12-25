@@ -1,0 +1,26 @@
+# --- secrets (never commit) ---
+# settings.json can hold telegram.bot_token via PATCH /api/settings
+.env
+settings.json
+# telegram_chats.json holds real chat IDs + member names
+telegram_chats.json
+
+# --- runtime state (machine-local, regenerable, not source) ---
+predictions/
+logs/
+*.db
+*.db-wal
+*.db-shm
+
+# --- python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# --- editors / OS ---
+.DS_Store
+.idea/
+.vscode/

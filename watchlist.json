@@ -1,0 +1,8 @@
+[
+  {
+    "horizon": "30m",
+    "enabled": true,
+    "telegram_chat_id": "",
+    "symbol": "^XSP"
+  }
+]

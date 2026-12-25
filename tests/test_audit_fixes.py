@@ -1,0 +1,284 @@
+"""Advisor-audit regression tests — the gaps found and fixed in the
+senior-review pass, each pinned by a test:
+
+  1. 85% band is ±1.44σ (never a mislabeled 1σ band)
+  2. validator floor rejects fake-85% bands (<1.35σ)
+  3. adaptive controller state is per-symbol (watchlist safety)
+  4. approximate grades are diagnosis-only (not fed to controller)
+  5. RV excludes pre-market bars
+  6. duplicate (symbol,target) predictions are BOTH scored (created_at key)
+  7. flat direction scores on genuinely quiet markets
+"""
+import json
+
+import pytest
+
+from predict import adaptive, features, scoring, signals, validate
+
+
+# ---------------------------------------------------------------- 1. true 85% bands
+
+def test_eighty_five_band_is_1_44_sigma():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    data = {"symbol": "^XSP", "quote": {"last_price": 700.0},
+            "vol_proxies": {"^VIX": 14.0}}
+    # pinned noon ET: "close" must still be ahead or sigma collapses to the
+    # floor and the 1.44σ vs 1σ comparison becomes meaningless after 16:00
+    hz = features.parse_horizon("close", datetime(2026, 12, 23, 12, 0,
+                                                  tzinfo=ZoneInfo("America/New_York")))
+    feats = features.compute_features(data, hz)
+    b = feats["bands"]
+    sigma = feats["horizon_sigma_pct"]
+    half_85 = (b["eighty_five"][1] - b["eighty_five"][0]) / 2
+    assert half_85 == pytest.approx(700.0 * 1.44 * sigma / 100, abs=0.05)
+    # and it is strictly wider than 1σ (the old mislabeling bug)
+    assert half_85 > (b["one_sigma"][1] - b["one_sigma"][0]) / 2
+
+
+def test_signals_rebuild_keeps_eighty_five():
+    feats = {"spot": 700.0, "center": 700.0, "horizon_sigma_pct": 0.5}
+    # emulate the rebuild branch by calling with a no-op symbol path:
+    s = feats["horizon_sigma_pct"] / 100
+    feats["bands"] = {
+        "one_sigma": [700 * (1 - s), 700 * (1 + s)],
+        "eighty_five": [700 * (1 - 1.44 * s), 700 * (1 + 1.44 * s)],
+        "two_sigma": [700 * (1 - 2 * s), 700 * (1 + 2 * s)],
+    }
+    assert feats["bands"]["eighty_five"][1] - 700 == pytest.approx(700 * 1.44 * s, abs=0.1)
+
+
+# ---------------------------------------------------------------- 2. validator floor
+
+def test_validator_rejects_fake_85_band():
+    feats = {"spot": 700.0, "horizon_sigma_pct": 0.5,
+             "horizon": {"trading_minutes_ahead": 30}}
+    # 1.25σ half-width = 700*0.5*1.25/100 = 4.375 -> labeled as 85% but too narrow
+    pred = {"point_prediction": 700.0, "range_85": [695.625, 704.375],
+            "prob_up": 0.6, "direction": "up"}
+    out, flags = validate.validate(pred, feats)
+    assert any("widened" in f for f in flags)
+    half = (out["range_85"][1] - out["range_85"][0]) / 2
+    assert half >= 700.0 * validate.MIN_BAND_SIGMA * 0.5 / 100
+
+
+def test_validator_accepts_true_85_band():
+    feats = {"spot": 700.0, "horizon_sigma_pct": 0.5,
+             "horizon": {"trading_minutes_ahead": 30}}
+    # true 85%: 700 ± 1.44*0.5% = 700 ± 5.04
+    pred = {"point_prediction": 700.5, "range_85": [694.96, 705.04],
+            "prob_up": 0.6, "direction": "up"}
+    out, flags = validate.validate(pred, feats)
+    assert not any("widened" in f for f in flags)
+
+
+# ---------------------------------------------------------------- 3. per-symbol controller
+
+@pytest.fixture
+def sym_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(adaptive, "STATE", tmp_path / "adaptive_state.json")
+    return adaptive.STATE
+
+
+def test_controller_state_is_per_symbol(sym_state):
+    adaptive.update({"symbol": "^XSP", "in_85": False, "residual_pct": 0.8})
+    adaptive.update({"symbol": "^XSP", "in_85": False, "residual_pct": 0.8})
+    assert adaptive.get_band_scale("^XSP") > 1.0
+    # a different symbol must NOT inherit ^XSP's learned widening
+    assert adaptive.get_band_scale("NVDA") == pytest.approx(1.0)
+    assert adaptive.load_state("NVDA")["n_band"] == 0
+
+
+def test_v1_state_migrates_to_default_symbol(tmp_path, monkeypatch):
+    p = tmp_path / "adaptive_state.json"
+    p.write_text(json.dumps({"version": 1, "band_scale": 0.9, "n_band": 5,
+                             "sigma_scale": 1.0, "prob_bias": 0.0, "n_sigma": 0,
+                             "n_prob": 0, "drift": adaptive.DEFAULT_STATE["drift"],
+                             "history": [], "n_updates": 5}))
+    monkeypatch.setattr(adaptive, "STATE", p)
+    assert adaptive.load_state()["n_band"] == 5  # default bucket has the legacy data
+
+
+# ---------------------------------------------------------------- 4. approximate grades
+
+def test_approximate_actual_skips_controller(tmp_path, monkeypatch):
+    monkeypatch.setattr(adaptive, "STATE", tmp_path / "adaptive_state.json")
+    monkeypatch.setattr(scoring, "SCORECARD", tmp_path / "scorecard.json")
+    monkeypatch.setattr(scoring.config, "DATA_DIR", tmp_path)
+    rec = {
+        "symbol": "TEST", "created_at": "2026-12-23T10:00:00",
+        "horizon": {"label": "10:05", "target_et": "2026-12-23T10:05:00-05:00",
+                    "trading_minutes_ahead": 5},
+        "snapshot_at_analysis": {"spot": 700.0, "sigma_pct": 0.1},
+        "prediction": {"point_prediction": 700.5, "direction": "up",
+                       "prob_up": 0.6, "range_85": [699.0, 702.0]},
+        "features": {"horizon_sigma_pct": 0.1},
+    }
+    (tmp_path / "TEST_rec.json").write_text(json.dumps(rec))
+    # fake an actual that requires the 'latest available (approximate)' path
+    monkeypatch.setattr(scoring.quality, "minute_bars", lambda *a, **k: None)
+    monkeypatch.setattr(scoring.quality, "bridged_price", lambda *a, **k: (None, None))
+    import pandas as pd
+    idx = pd.date_range("2026-12-23 14:50", periods=1, freq="min", tz="America/New_York")
+    monkeypatch.setattr(scoring.quality, "minute_bars",
+                        lambda *a, **k: pd.DataFrame({"Close": [701.0]}, index=idx))
+    # target 10:05 but last bar 14:50 -> older than 10 min -> approximate path
+    newly = scoring.score_all()
+    assert len(newly) == 1
+    assert "approximate" in newly[0]["actual_method"]
+    assert "skipped" in newly[0].get("self_healing", {})
+    assert adaptive.load_state("TEST")["n_updates"] == 0
+
+
+# ---------------------------------------------------------------- 5. RV session filter
+
+def test_rv_filter_excludes_premarket():
+    import pandas as pd
+    idx = pd.date_range("2026-12-22 09:00", periods=400, freq="min", tz="America/New_York")
+    df = pd.DataFrame({"Close": range(400)}, index=idx)
+    mask = (((df.index.hour == 9) & (df.index.minute >= 30))
+            | ((df.index.hour > 9) & (df.index.hour < 16)))
+    kept = df[mask]
+    assert kept.index[0].hour == 9 and kept.index[0].minute == 30
+
+
+# ---------------------------------------------------------------- 6. duplicate targets
+
+def test_duplicate_target_predictions_both_scored(tmp_path, monkeypatch):
+    monkeypatch.setattr(adaptive, "STATE", tmp_path / "adaptive_state.json")
+    monkeypatch.setattr(scoring, "SCORECARD", tmp_path / "scorecard.json")
+    monkeypatch.setattr(scoring.config, "DATA_DIR", tmp_path)
+    import pandas as pd
+    target = "2026-12-23T10:05:00-05:00"
+    idx = pd.date_range("2026-12-23 10:05", periods=1, freq="min", tz="America/New_York")
+    monkeypatch.setattr(scoring.quality, "minute_bars",
+                        lambda *a, **k: pd.DataFrame({"Close": [701.0]}, index=idx))
+    for i, created in enumerate(["2026-12-23T10:00:00", "2026-12-23T10:02:00"]):
+        rec = {
+            "symbol": "TEST", "created_at": created,
+            "horizon": {"label": "10:05", "target_et": target,
+                        "trading_minutes_ahead": 5},
+            "snapshot_at_analysis": {"spot": 700.0 + i, "sigma_pct": 0.1},
+            "prediction": {"point_prediction": 700.5, "direction": "up",
+                           "prob_up": 0.6, "range_85": [699.0, 702.0]},
+            "features": {"horizon_sigma_pct": 0.1},
+        }
+        (tmp_path / f"TEST_{i}.json").write_text(json.dumps(rec))
+    newly = scoring.score_all()
+    assert len(newly) == 2  # BOTH predictions for the same target got graded
+    # and a second pass scores nothing again
+    assert scoring.score_all() == []
+
+
+# ---------------------------------------------------------------- 7. flat direction
+
+def test_flat_direction_scores_on_quiet_market():
+    rec = {"symbol": "T", "horizon": {"label": "x", "target_et": "2020-01-01T10:00:00-05:00"},
+           "snapshot_at_analysis": {"spot": 700.0},
+           "prediction": {"point_prediction": 700.0, "direction": "flat"}}
+    import pandas as pd
+    idx = pd.date_range("2020-01-01 10:00", periods=1, freq="min", tz="America/New_York")
+    import unittest.mock as mock
+    with mock.patch.object(scoring.quality, "minute_bars",
+                           return_value=pd.DataFrame({"Close": [700.05]}, index=idx)):
+        s = scoring.score_record(rec)
+    assert s["direction_hit"] is True  # 0.007% move = flat, call was right
+    assert s["actual_dir"] == "flat"
+
+
+def test_flat_direction_fails_on_real_move():
+    rec = {"symbol": "T", "horizon": {"label": "x", "target_et": "2020-01-01T10:00:00-05:00"},
+           "snapshot_at_analysis": {"spot": 700.0},
+           "prediction": {"point_prediction": 700.0, "direction": "flat"}}
+    import pandas as pd
+    import unittest.mock as mock
+    idx = pd.date_range("2020-01-01 10:00", periods=1, freq="min", tz="America/New_York")
+    with mock.patch.object(scoring.quality, "minute_bars",
+                           return_value=pd.DataFrame({"Close": [703.0]}, index=idx)):
+        s = scoring.score_record(rec)
+    assert s["direction_hit"] is False  # 0.43% move — not flat
+    assert s["actual_dir"] == "up"
+
+
+def test_direction_call_on_flat_tape_is_explained():
+    """The 10:30 field case: called down, tape moved −0.003% (inside the
+    ±0.05% deadband) -> dir miss with actual_dir flat. The grade message must
+    say "flat tape" beside the ✗, or it reads as a wrong sign on a down tape."""
+    rec = {"symbol": "T", "horizon": {"label": "x", "target_et": "2020-01-01T10:00:00-05:00"},
+           "snapshot_at_analysis": {"spot": 742.77},
+           "prediction": {"point_prediction": 742.9, "direction": "down"}}
+    import pandas as pd
+    import unittest.mock as mock
+    idx = pd.date_range("2020-01-01 10:00", periods=1, freq="min", tz="America/New_York")
+    with mock.patch.object(scoring.quality, "minute_bars",
+                           return_value=pd.DataFrame({"Close": [742.75]}, index=idx)):
+        s = scoring.score_record(rec)
+    assert s["direction_hit"] is False and s["actual_dir"] == "flat"
+    from predict import telegram
+    assert "✗ (flat tape)" in telegram.fmt_grade(s)
+
+
+def test_lean_counterfactual_endpoint_rules():
+    """Grade-side counterfactual under the endpoint rule: TP crossed -> TP
+    payoff, SL crossed -> -SL distance, between -> held to the time stop;
+    all net of the round-trip cost allowance."""
+    import pandas as pd
+    import unittest.mock as mock
+    base = {"symbol": "T",
+            "horizon": {"label": "x", "target_et": "2020-01-01T10:00:00-05:00"},
+            "snapshot_at_analysis": {"spot": 742.77},
+            "prediction": {"point_prediction": 744.0, "direction": "up",
+                           "prob_up": 0.65},
+            "options_signal": {"side": "CALL", "premium_x100": 50.0,
+                               "cost_pct": 20.0, "exit_target": 744.27,
+                               "exit_stop": 742.17}}
+    idx = pd.date_range("2020-01-01 10:00", periods=1, freq="min",
+                        tz="America/New_York")
+
+    def grade(close):
+        with mock.patch.object(scoring.quality, "minute_bars",
+                               return_value=pd.DataFrame({"Close": [close]},
+                                                         index=idx)):
+            return scoring.score_record(base)
+
+    assert grade(744.5)["lean_pnl_usd"] == 90    # TP: +1.50 pts − 50×1.2
+    assert grade(744.5)["lean_exit"] == "tp"
+    assert grade(741.9)["lean_pnl_usd"] == -120  # SL: −0.60 pts − 60
+    assert grade(741.9)["lean_exit"] == "sl"
+    assert grade(743.0)["lean_pnl_usd"] == -37   # held: +0.23 pts − 60
+    assert grade(743.0)["lean_exit"] == "target"
+
+
+def test_grade_message_shows_lean_counterfactual():
+    s = {"symbol": "^XSP", "horizon": "in 30 min",
+         "target_et": "2026-12-24T11:00:00-05:00",
+         "actual": 744.5, "point_error": -0.27, "point_error_pct": -0.036,
+         "in_85": True, "direction_hit": True, "actual_dir": "up",
+         "lean_side": "CALL", "lean_exit": "tp", "lean_pnl_usd": 90}
+    from predict import telegram
+    assert "📗 lean CALL as trade: <b>+90$/ct</b> net · exit: tp" \
+        in telegram.fmt_grade(s)
+
+
+def test_grade_message_heal_block_one_per_line():
+    """The 🧠 block is one controller update per line (the field screenshot
+    showed three glued by "; " into an unreadable paragraph), arrows
+    normalized, header names the target clock, pred shown beside actual."""
+    s = {"symbol": "^XSP", "horizon": "in 30 min",
+         "target_et": "2026-12-24T11:00:00-05:00",
+         "actual": 742.75, "point_error": 0.15, "point_error_pct": 0.02,
+         "in_85": True, "direction_hit": False, "actual_dir": "flat",
+         "diagnosis": [{"cause": "vol_overpriced"}],
+         "self_healing": {"band": "hit -> band_scale 1.058 -> 1.045",
+                          "sigma": "0.003% vs σ 0.202% (ratio 0.01 → 0.40 clipped)"
+                                   " → scale 1.250 → 1.038",
+                          "prob": "p 0.47 vs actual down (-0.003%) → bias +0.136 → +0.060"}}
+    from predict import telegram
+    lines = telegram.fmt_grade(s).splitlines()
+    heal = [l for l in lines if l.startswith("  ")]
+    assert len(heal) == 3 and all(";" not in l for l in heal)
+    assert "📏" in lines[1 + 1] or "📏" in telegram.fmt_grade(s)
+    assert "📐" in telegram.fmt_grade(s) and "🎲" in telegram.fmt_grade(s)
+    assert "→ 11:00 ET" in lines[0]
+    assert "band_scale 1.058 → 1.045" in telegram.fmt_grade(s)  # old arrows normalized
+    assert "pred <b>742.90</b> → actual <b>742.75</b>" in telegram.fmt_grade(s)

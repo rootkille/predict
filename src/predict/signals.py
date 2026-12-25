@@ -1,0 +1,211 @@
+"""Advanced signal layer — the deterministic accuracy stack.
+
+Four corrections applied on top of raw quotes, each attacking a specific
+error source observed in grading:
+
+1. FUTURES LEAD-LAG ANCHOR: the cash index feed lags; ES futures lead it.
+   We adjust the stale cash price by the futures' move since the last common
+   bar. (Attacks: 15-min stale-spot errors.)
+2. REALIZED VOL BLEND: EWMA realized vol (2-session half-life) from 1-min
+   returns, blended 60/40 with the VIX anchor. The half-life matters: a flat
+   5-day window kept XSP bands ~35% too wide for days after the Dec-17 spike
+   (23.8% RV day still fully weighted), while VIX1D and the last sessions
+   both said ~10. Exponential decay makes the estimator react within a day.
+   (Attacks: wrong sigma in changing regimes.)
+3. INTRADAY SEASONALITY: markets have measurable time-of-day drift (lunch
+   fade, MOC flow). A 1-year hourly profile gives an expected drift term
+   from now to the horizon target. (Attacks: under-called lunch drift.)
+4. The scoring module adds residual bias correction + naive-benchmark skill
+   (see scoring.py).
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+import yfinance as yf
+
+from . import quality
+
+ET = ZoneInfo("America/New_York")
+
+# cash symbol -> liquid futures that lead it
+FUTURES_MAP = {
+    "^XSP": "ES=F", "^GSPC": "ES=F", "SPX": "ES=F", "XSP": "ES=F",
+    "^DJI": "YM=F", "DJX": "YM=F",
+    "^IXIC": "NQ=F", "^NDX": "NQ=F", "XND": "NQ=F",
+    "^RUT": "RTY=F",
+}
+
+DRIFT_CAP_PCT = 0.6  # never trust seasonality beyond +/-0.6% over a horizon
+RV_WEIGHT = 0.6      # blend weight on realized vol vs the VIX/IV anchor
+RV_HALFLIFE_DAYS = 2.0  # EWMA decay: a vol spike fades instead of poisoning
+                        # the whole 5-day window (RiskMetrics-style, faster)
+
+
+def _bars(symbol: str, period: str = "1d", interval: str = "1m"):
+    h = yf.Ticker(symbol).history(period=period, interval=interval)
+    if h is None or h.empty:
+        return None
+    h.index = h.index.tz_convert(ET)
+    return h
+
+
+# ---------------------------------------------------------------- 1. futures anchor
+
+def futures_adjusted_spot(symbol: str, stale_price: float | None) -> tuple[float | None, str | None]:
+    """Adjust a (possibly stale) cash price by the futures move since the last
+    common 1-min bar between the two feeds."""
+    fut = FUTURES_MAP.get(symbol.upper())
+    if not fut or stale_price is None:
+        return stale_price, None
+    try:
+        hs = quality.minute_bars(symbol)
+        hf = _bars(fut)
+        if hs is None or hf is None:
+            return stale_price, None
+        common = hs.index.intersection(hf.index)
+        if common.empty:
+            return stale_price, None
+        t = common[-1]
+        base = float(hf.Close.loc[t])
+        nowp = float(hf.Close.iloc[-1])
+        if base <= 0:
+            return stale_price, None
+        move = nowp / base - 1.0
+        implied = stale_price * (1.0 + move)
+        note = (f"{fut} {move*100:+.3f}% since {t.strftime('%H:%M')} ET "
+                f"-> spot adjusted {stale_price:.2f} -> {implied:.2f}")
+        return round(implied, 2), note
+    except Exception:
+        return stale_price, None
+
+
+# ---------------------------------------------------------------- 2. realized vol
+
+def realized_vol_pct(symbol: str) -> float | None:
+    """EWMA realized vol (annualized %) from 1-min returns during regular hours.
+
+    Exponentially weighted by bar age (half-life = RV_HALFLIFE_DAYS sessions)
+    so an old vol spike decays instead of dominating the estimate for five
+    straight days. For indices, uses the liquid proxy (SPY/QQQ...) since %
+    returns are ~identical."""
+    src = quality.BRIDGE_MAP.get(symbol.upper(), symbol)
+    try:
+        h = _bars(src, period="7d")
+        if h is None:
+            return None
+        h = h[h.index.weekday < 5]
+        # regular hours only: 09:30–15:59 (hour>=9 would include thin 9:00-9:29
+        # pre-market bars and inflate realized vol)
+        in_session = (((h.index.hour == 9) & (h.index.minute >= 30))
+                      | ((h.index.hour > 9) & (h.index.hour < 16)))
+        h = h[in_session]
+        rets = (h.Close.pct_change().dropna() * 100)
+        if len(rets) < 200:
+            return None
+        vals = rets.tolist()
+        n = len(vals)
+        hl_bars = RV_HALFLIFE_DAYS * 390
+        num = den = 0.0
+        for i, r in enumerate(vals):
+            w = 0.5 ** ((n - 1 - i) / hl_bars)  # age in bars from the newest
+            num += w * r * r
+            den += w
+        rv_per_min = (num / den) ** 0.5
+        return round(rv_per_min * (390 * 252) ** 0.5, 2)
+    except Exception:
+        return None
+
+
+# ---------------------------------------------------------------- 3. seasonality
+
+def hourly_drift_table(symbol: str):
+    """Mean % return per hour-of-session from ~1 year of 1h bars."""
+    try:
+        h = _bars(symbol, period="1y", interval="1h")
+        if h is None or len(h) < 100:
+            return None
+        h = h[h.index.weekday < 5]
+        h = h[(h.index.hour >= 9) & (h.index.hour <= 15)]
+        rets = h.Close.pct_change().dropna() * 100
+        table = rets.groupby(rets.index.hour).mean()
+        return table if len(table) >= 4 else None
+    except Exception:
+        return None
+
+
+def expected_drift(symbol: str, now: datetime, target: datetime, table=None) -> tuple[float | None, str | None]:
+    """Expected seasonal drift (%) from now to target, summing hourly-profile
+    means over the intervening session hours. Capped at +/-DRIFT_CAP_PCT."""
+    if table is None:
+        table = hourly_drift_table(symbol)
+    if table is None or target <= now:
+        return None, None
+    total = 0.0
+    cur = now.replace(minute=0, second=0, microsecond=0)
+    guard = 0
+    while cur < target and guard < 500:
+        if cur.weekday() < 5 and 9 <= cur.hour <= 15:
+            total += float(table.get(cur.hour, 0.0))
+        cur += timedelta(hours=1)
+        guard += 1
+    total = max(-DRIFT_CAP_PCT, min(DRIFT_CAP_PCT, total))
+    return round(total, 3), f"seasonal drift {total:+.3f}% over horizon (1y hourly profile)"
+
+
+# ---------------------------------------------------------------- orchestration
+
+def enrich(symbol: str, feats: dict, hz: dict) -> dict:
+    """Apply all corrections to a features dict in place. Returns notes."""
+    notes: dict = {}
+    spot = feats.get("spot")
+    if spot is None:
+        return notes
+    tdays = max(hz.get("trading_days_ahead") or 0, 1e-6)
+
+    # 1) futures lead-lag anchor
+    adj, note = futures_adjusted_spot(symbol, spot)
+    if adj is not None and note:
+        feats["spot_raw"] = spot
+        feats["spot"] = adj
+        notes["futures_anchor"] = note
+
+    # 2) realized-vol blend
+    rv = realized_vol_pct(symbol)
+    anchor = feats.get("vol_annual_pct")
+    if rv is not None and anchor is not None:
+        blended = round(RV_WEIGHT * rv + (1 - RV_WEIGHT) * anchor, 2)
+        notes["vol_blend"] = f"RV-EWMA({RV_HALFLIFE_DAYS:g}d)={rv}% blended {int(RV_WEIGHT*100)}/{int((1-RV_WEIGHT)*100)} with {feats.get('vol_source')}={anchor}%"
+    elif rv is not None:
+        blended = rv
+        notes["vol_blend"] = f"RV-EWMA({RV_HALFLIFE_DAYS:g}d)={rv}% (no VIX/IV anchor available)"
+    else:
+        blended = anchor
+    if blended:
+        feats["vol_annual_pct"] = blended
+        feats["vol_source"] = (feats.get("vol_source") or "") + " [RV-blended]"
+        sigma = blended * (tdays / 252) ** 0.5
+        feats["horizon_sigma_pct"] = round(sigma, 3)
+
+    # 3) seasonal drift -> adjusted center
+    target = datetime.fromisoformat(hz["target_et"])
+    drift, dnote = expected_drift(symbol, datetime.now(ET), target)
+    if drift is not None:
+        feats["seasonal_drift_pct"] = drift
+        notes["seasonality"] = dnote
+
+    center = feats["spot"] * (1.0 + (feats.get("seasonal_drift_pct") or 0.0) / 100.0)
+    feats["center"] = round(center, 2)
+
+    # rebuild bands around the adjusted center with the blended sigma
+    sigma = feats.get("horizon_sigma_pct")
+    if sigma:
+        s = sigma / 100.0
+        feats["bands"] = {
+            "one_sigma": [round(center * (1 - s), 2), round(center * (1 + s), 2)],
+            "eighty_five": [round(center * (1 - 1.44 * s), 2), round(center * (1 + 1.44 * s), 2)],
+            "two_sigma": [round(center * (1 - 2 * s), 2), round(center * (1 + 2 * s), 2)],
+        }
+    feats["signals"] = notes
+    return notes
