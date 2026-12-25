@@ -21,6 +21,11 @@ ET = ZoneInfo("America/New_York")
 # publishing a corridor of ±0.0 points.
 MIN_TRADEABLE_MINUTES = 15.0
 
+# Below this the record is a slot call, not the day, and telegram prints no DAY
+# TICKET under it. Named here so the horizon label can say so out loud rather
+# than letting the trader discover it by absence.
+DAY_TICKET_MINUTES = 120.0
+
 
 def parse_horizon(horizon: str, now_et: datetime | None = None) -> dict:
     """Parse a horizon string into a target datetime (ET) and minutes-of-session math.
@@ -86,6 +91,14 @@ def parse_horizon(horizon: str, now_et: datetime | None = None) -> dict:
             cm, rolled = ncm, True
         label = (f"today's close ({cm // 60:02d}:{cm % 60:02d} ET)" if not rolled
                  else f"{target:%a %m-%d} close ({cm // 60:02d}:{cm % 60:02d} ET)")
+        # Say how much session is left. telegram._is_day_horizon withholds the
+        # DAY TICKET below 120 trading minutes, so a "close" asked at 12:12 on
+        # a half-day was labelled "today's close (13:00 ET)" — the words of the
+        # day ticket — and then shipped no ticket at all. The label now carries
+        # the thing that decides it, so the trader can see it is a short one.
+        left = _trading_minutes_between(now_et, target)
+        if left < DAY_TICKET_MINUTES:
+            label += f" · {left:.0f} min of session left"
 
     elif "tomorrow" in h:
         target = _session_close_ahead(now_et, 1)

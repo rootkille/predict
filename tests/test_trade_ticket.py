@@ -301,7 +301,11 @@ def test_close_summary_override_ledger(settings_file):
     msg = telegram.fmt_close_summary([], scored, {}, {})
     assert "overriding today's verdicts" in msg
     assert "12:12 lean CALL → -60$/ct" in msg
-    assert "net -100$/ct — skipping won by $100/ct" in msg
+    # each line is $/ct on one contract; the net is across both, so it is
+    # dollars and says it is summed — see test_the_close_summary_does_not_call_
+    # a_sum_a_per_contract_result
+    assert "summed across 2 calls" in msg
+    assert "net -100$ — skipping won by $100 per contract of each call" in msg
 
 
 def test_close_summary_ledger_honest_when_overriding_would_win(settings_file):
@@ -313,7 +317,7 @@ def test_close_summary_ledger_honest_when_overriding_would_win(settings_file):
                "target_et": "2026-12-24T13:00:00-05:00", "lean_side": "PUT",
                "lean_pnl_usd": 90, "lean_exit": "tp"}]
     msg = telegram.fmt_close_summary([], scored, {}, {})
-    assert "net +30$/ct — overriding would have won today" in msg
+    assert "net +30$ — overriding would have won today" in msg
 
 
 def test_close_summary_paper_loop_line(settings_file):

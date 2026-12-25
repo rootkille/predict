@@ -382,3 +382,166 @@ def test_grade_message_heal_block_one_per_line():
     assert "→ 11:00 ET" in lines[0]
     assert "band_scale 1.058 → 1.045" in telegram.fmt_grade(s)  # old arrows normalized
     assert "pred <b>742.90</b> → actual <b>742.75</b>" in telegram.fmt_grade(s)
+
+# ------------------------------------------------- the messages read as messages
+
+def test_grade_headline_agrees_with_the_money_line():
+    """The ✅ was keyed off in_85 alone. On a 0.1%-move day the band is easy to
+    hit, so a call could be headlined ✅ while the line directly beneath it said
+    the direction was wrong and the lean as a trade lost $210/ct. The glyph has
+    to answer "was I right", which is two questions: band AND side."""
+    from predict import telegram
+    band_only = {"symbol": "^XSP", "horizon": "in 30 min",
+                 "target_et": "2026-12-24T11:00:00-05:00", "actual": 742.75,
+                 "point_error": 0.15, "point_error_pct": 0.02,
+                 "in_85": True, "direction_hit": False, "actual_dir": "down",
+                 "lean_side": "CALL", "lean_exit": "target",
+                 "lean_pnl_usd": -210}
+    msg = telegram.fmt_grade(band_only)
+    assert msg.startswith("◐"), msg.splitlines()[0]
+    assert "-210$/ct" in msg
+
+    both = dict(band_only, in_85=True, direction_hit=True)
+    assert telegram.fmt_grade(both).startswith("✅")
+
+    neither = dict(band_only, in_85=False, direction_hit=False)
+    assert telegram.fmt_grade(neither).startswith("❌")
+
+    # direction not adjudicated is not a pass
+    unknown = dict(band_only, direction_hit=None)
+    assert telegram.fmt_grade(unknown).startswith("📊")
+
+
+def test_grade_head_does_not_repeat_the_clock():
+    """fmt_prediction guards `target not in label`; the grade head never got
+    the guard and printed "today's close (13:00 ET) → 13:00 ET"."""
+    from predict import telegram
+    s = {"symbol": "^XSP", "horizon": "today's close (13:00 ET)",
+         "target_et": "2026-12-24T13:00:00-05:00", "actual": 742.75,
+         "in_85": True, "direction_hit": True}
+    head = telegram.fmt_grade(s).splitlines()[0]
+    assert head.count("13:00") == 1, head
+
+
+def test_a_model_below_naive_says_so_near_the_top():
+    """skill_vs_naive is the one calibration number that changes what the
+    trader should do with the verdict, and it was the last line of the 🎯
+    message. Over n=9 the live model is -45% against naive with 22% direction
+    accuracy; that belongs under the header, not under the foot."""
+    from predict import telegram
+    stats = {"n": 9, "mae_pct": 0.103, "skill_vs_naive": -0.451,
+             "direction_accuracy": 0.222}
+    rec = {"symbol": "^XSP", "created_at": "2026-12-24T10:00:00",
+           "horizon": {"label": "today's close (16:00 ET)",
+                       "target_et": "2026-12-24T16:00:00-05:00",
+                       "trading_minutes_ahead": 300},
+           "snapshot_at_analysis": {"spot": 735.0, "sigma_pct": 0.30},
+           "prediction": {"point_prediction": 737.2, "direction": "up",
+                          "prob_up": 0.62, "range_85": [732.8, 737.2]},
+           "features": {"vol_proxies": {"^VIX1D": 15.0, "^TNX": 4.3}}}
+    msg = telegram.fmt_prediction(rec, stats=stats)
+    lines = msg.splitlines()
+    assert any("below naive" in l for l in lines[:4]), lines[:4]
+    assert "-45%" in msg and "22%" in msg       # and the rate is a rate
+
+    # a model that beats naive does not get to shout about it
+    good = telegram.fmt_prediction(rec, stats={"n": 9, "skill_vs_naive": 0.12})
+    assert "below naive" not in good
+
+    # and neither does a sample too small to mean anything
+    thin = telegram.fmt_prediction(rec, stats={"n": 2, "skill_vs_naive": -0.9})
+    assert "below naive" not in thin
+
+
+def test_paper_close_reports_dollars_not_only_a_percentage():
+    """A trader sizes in dollars. "+62.0% net" on a $1.65 premium is $1.02 a
+    share; "-100.0% net" is the premium gone. `pnl` was on the position and
+    was never printed."""
+    from predict import telegram
+    msg = telegram.fmt_paper_close(
+        {"side": "CALL", "symbol": "^XSP", "ret_pct": 62.0, "pnl": 1.02,
+         "exit_reason": "TAKE_PROFIT", "spot": 744.0, "actual": 748.9,
+         "mark": 2.68, "premium": 1.65, "cost_pct": 20.0})
+    assert "+1.02$/sh" in msg and "+62.0% net" in msg
+
+    loss = telegram.fmt_paper_close(
+        {"side": "PUT", "symbol": "^XSP", "ret_pct": -100.0, "pnl": -1.98,
+         "spot": 744.0, "actual": 741.0, "mark": 0.0, "premium": 1.65,
+         "cost_pct": 20.0})
+    assert "-1.98$/sh" in loss
+
+
+def test_close_summary_prints_rates_as_rates():
+    """dir 0.222 beside skill -45% read as two different kinds of number."""
+    from predict import telegram
+    msg = telegram.fmt_close_summary(
+        ["^XSP 743.09"], [], {"n": 9, "mae_pct": 0.103,
+                              "skill_vs_naive": -0.451,
+                              "direction_accuracy": 0.222,
+                              "band85_hit_rate": 0.55}, {})
+    assert "dir 22%" in msg and "85% 55%" in msg
+    assert "0.222" not in msg
+
+
+def test_a_short_close_label_says_how_much_day_is_left():
+    """_is_day_horizon withholds the DAY TICKET below 120 trading minutes, so
+    a "close" asked at 12:12 on a half-day was labelled "today's close" — the
+    words of the day ticket — and shipped no ticket. The label now carries the
+    thing that decides it."""
+    from datetime import datetime
+    from predict import features
+    now = datetime(2026, 12, 24, 12, 12, tzinfo=ET)
+    h = features.parse_horizon("close", now)
+    assert "min of session left" in h["label"], h["label"]
+    assert "48 min" in h["label"], h["label"]
+
+    # a full day's worth does not get the caveat
+    full = features.parse_horizon("close", datetime(2026, 12, 23, 9, 45, tzinfo=ET))
+    assert "min of session left" not in full["label"]
+
+
+def test_the_day_ticket_threshold_has_one_owner():
+    """telegram used to hardcode 120 while features.py decided the label. Two
+    copies is how the label and the ticket policy come to disagree."""
+    import inspect
+    from predict import features, telegram
+    src = inspect.getsource(telegram._is_day_horizon)
+    assert "DAY_TICKET_MINUTES" in src
+    assert "< 120" not in src
+    assert features.DAY_TICKET_MINUTES == 120.0
+
+
+def test_the_close_summary_does_not_call_a_sum_a_per_contract_result():
+    """Three calls at three horizons netted -217. Each line above is $/ct on
+    one contract; the net is across all three and they were never held
+    together, so "$217/ct per contract" claims a result no single trade had."""
+    from predict import telegram
+    rows = [{"symbol": "^XSP", "horizon": "in 30 min",
+             "target_et": "2026-12-24T13:00:00-05:00", "actual": 742.75,
+             "in_85": True, "direction_hit": False,
+             "lean_side": "CALL", "lean_exit": "sl", "lean_pnl_usd": -134},
+            {"symbol": "^XSP", "horizon": "today's close",
+             "target_et": "2026-12-24T13:00:00-05:00", "actual": 742.75,
+             "in_85": True, "direction_hit": True,
+             "lean_side": "PUT", "lean_exit": "target", "lean_pnl_usd": -11},
+            {"symbol": "^XSP", "horizon": "in 30 min",
+             "target_et": "2026-12-24T13:00:00-05:00", "actual": 742.75,
+             "in_85": True, "direction_hit": True,
+             "lean_side": "PUT", "lean_exit": "sl", "lean_pnl_usd": -72}]
+    msg = telegram.fmt_close_summary(["^XSP 742.75"], rows, {}, {})
+    assert "summed across 3 calls" in msg
+    assert "not one position" in msg
+    assert "$/ct per contract" not in msg
+
+
+def test_morning_brief_labels_its_signal_bits():
+    """Unnamed, they landed as bare lines between the gates and the headlines
+    and read as part of the pre-market lean block."""
+    from predict import telegram
+    msg = telegram.fmt_morning_brief(
+        {"date": "Fri Dec 26", "symbol": "^XSP", "context_line": "calm"},
+        ["ES=F +0.03% pre-market", "VIX1D 11.2"], None, ["a headline"])
+    lines = msg.splitlines()
+    i = lines.index("market signals:")
+    assert lines[i + 1].startswith("  · ")
+    assert lines.index("headlines:") > i

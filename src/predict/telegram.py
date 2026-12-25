@@ -98,6 +98,17 @@ def _countdown(target_iso: str) -> str:
         return ""
 
 
+def _pct(v) -> str:
+    """A rate as a percentage. calibration_stats returns direction_accuracy and
+    band85_hit_rate as 0–1 fractions while every other figure in these messages
+    is a percent, so "dir 0.222" sat beside "skill -45%" reading like two
+    different kinds of number."""
+    try:
+        return f"{float(v) * 100:.0f}%"
+    except (TypeError, ValueError):
+        return "?"
+
+
 def _record_line(stats: dict) -> str:
     n = stats.get("n") or 0
     if not n:
@@ -110,6 +121,31 @@ def _record_line(stats: dict) -> str:
     if skill is not None:
         parts.append(f"skill {skill*100:+.0f}% vs naive")
     return "record: " + " · ".join(parts)
+
+
+def _is_below_naive(stats: dict) -> bool:
+    """Is the model currently worse than "predict today's close again"?
+
+    This is the one calibration number that changes what the trader should do
+    with everything above it, and it was the last line of every message. n>=3
+    because below that the estimate is noise and shouting about it is worse
+    than silence."""
+    try:
+        if (stats.get("n") or 0) < 3:
+            return False
+        return float(stats.get("skill_vs_naive")) < 0
+    except (TypeError, ValueError):
+        return False
+
+
+def _naive_warning(stats: dict) -> str:
+    s = stats or {}
+    return (f"⚠️ <b>below naive</b> — over n={s.get('n')} this model's point "
+            f"forecast is worse than simply repeating the last close "
+            f"(skill {float(s.get('skill_vs_naive'))*100:+.0f}%)"
+            + (f", direction {_pct(s.get('direction_accuracy'))}"
+               if s.get("direction_accuracy") is not None else "")
+            + "). Weigh the verdicts below accordingly.")
 
 
 # one icon per self-healing controller, so the 🧠 block scans top-down:
@@ -204,7 +240,20 @@ def fmt_prediction(rec: dict, stats: dict | None = None) -> str:
     # questions; the analyst context (raw read, point, corridor, vol, bands)
     # follows it. A SKIP line carries the gates + the price of overriding —
     # never a "lean SIDE" to override WITH.
+    if stats is None:
+        from . import scoring
+        try:
+            stats = scoring.calibration_stats()
+        except Exception:
+            stats = {}
     lines = [head]
+    # The running record goes under the header, not at the foot — and only when
+    # it says something that changes how to read the verdict. "skill +12%" is
+    # trivia in a trade alert; "below naive" means every number beneath it is
+    # from a model that has been losing to "repeat the last close", and that
+    # was the last line of the message while the verdict sat at the top.
+    if _is_below_naive(stats or {}):
+        lines.append(_naive_warning(stats or {}))
     # On the DAY analysis the ticket IS the message's headline: direction →
     # bid → exit, before any of the analyst context. On an intraday slot it
     # is not — a 30-minute call is a timing aid, not a trade plan, and
@@ -308,12 +357,6 @@ def fmt_prediction(rec: dict, stats: dict | None = None) -> str:
     except Exception:
         pass
 
-    if stats is None:
-        from . import scoring
-        try:
-            stats = scoring.calibration_stats()
-        except Exception:
-            stats = {}
     rl = _record_line(stats or {})
     if rl:
         lines.append(_esc(rl))
@@ -345,9 +388,12 @@ def _is_day_horizon(rec: dict) -> bool:
         return False
     # ...and the record has to actually SPAN the day. A 30-minute slot fired
     # at 15:33 is clamped to the same bell, so the bell alone is not enough;
-    # the elapsed trading minutes say how much day is being described.
+    # the elapsed trading minutes say how much day is being described. The
+    # threshold belongs to features.py, which now prints it in the label —
+    # two copies of it is how the label and the ticket policy come to disagree.
     try:
-        if float(hz.get("trading_minutes_ahead") or 0) < 120:
+        from . import features as features_mod
+        if float(hz.get("trading_minutes_ahead") or 0) < features_mod.DAY_TICKET_MINUTES:
             return False
     except (TypeError, ValueError):
         return False
@@ -465,16 +511,26 @@ def notify_prediction(record: dict, file_path) -> None:
     A non-daemon thread lets the process finish delivery before exiting."""
     def _run():
         try:
-            from . import watchlist
+            from . import atomicio, watchlist
             symbol = record.get("symbol", "")
             chat = watchlist.chat_for(symbol)
             msg_id = _send_ret(fmt_prediction(record), chat_id=chat)
             if msg_id:
-                rec = json.loads(open(file_path).read())
-                rec["telegram_message_id"] = msg_id
-                if chat:
-                    rec["telegram_chat_id"] = str(chat)
-                open(file_path, "w").write(json.dumps(rec, indent=2))
+                # This used to be open()/read() + open(w)/write() from a
+                # background thread, racing _store() and the 30-min scoring
+                # pass over the same file — the exact truncation atomicio was
+                # introduced to prevent (f9a8e49). update_json holds the lock
+                # across the read-modify-write, so the message id lands or the
+                # record is untouched; it never lands half-written.
+                def _stamp(rec):
+                    if not isinstance(rec, dict):
+                        return rec
+                    rec["telegram_message_id"] = msg_id
+                    if chat:
+                        rec["telegram_chat_id"] = str(chat)
+                    return rec
+
+                atomicio.update_json(file_path, _stamp, {})
         except Exception:
             pass
     threading.Thread(target=_run, daemon=False).start()
@@ -512,10 +568,28 @@ def fmt_grade(s: dict, stats: dict | None = None) -> str:
         dmark += " (flat tape)"
     err = s.get("point_error_pct")
     target = (s.get("target_et") or "")[11:16]
-    head = f"{'✅' if s.get('in_85') else '❌'} <b>GRADED {_esc(s.get('symbol'))}"
+    # The headline glyph has to answer the question the trader is actually
+    # asking — "was I right?" — and "was I right" is two questions here: did
+    # the close land in the band, and did the side agree with the tape. A bare
+    # ✅ keyed off in_85 alone marked a call ✅ while the very next line said
+    # the direction was wrong and the lean as a trade lost $210/ct. The band is
+    # the easier of the two to hit on a 0.1%-move day, so ✅ meant little.
+    band_ok = bool(s.get("in_85"))
+    dir_ok = s.get("direction_hit")
+    if dir_ok is None:
+        glyph = "📊"                      # graded, direction not adjudicated
+    elif band_ok and dir_ok:
+        glyph = "✅"
+    elif band_ok or dir_ok:
+        glyph = "◐"                       # split: one of the two
+    else:
+        glyph = "❌"
+    head = f"{glyph} <b>GRADED {_esc(s.get('symbol'))}"
     if s.get("horizon"):
         head += f" · {_esc(s.get('horizon'))}"
-    if target:
+    # fmt_prediction guards this with `target not in label`; the grade head
+    # never got the guard and printed "today's close (13:00 ET) → 13:00 ET".
+    if target and target not in (s.get("horizon") or ""):
         head += f" → {target} ET"
     lines = [head + "</b>"]
     # the predicted point is recoverable from the entry: actual + point_error
@@ -581,8 +655,12 @@ def fmt_morning_brief(q: dict, sig_bits: list, rec_json: dict | None,
         # the contract between tool and trader: what would make today tradeable
         lines.append("gates for a trade: P(up) ≥60%/≤40% · move ≥ cost floor · "
                      "no burst/event · real-chain cost clears — else NO TRADE")
-    for bit in sig_bits:
-        lines.append(_esc(bit))
+    # Named, because unnamed they landed as bare lines between the gates and
+    # the headlines and read as part of the pre-market lean block.
+    if sig_bits:
+        lines.append("market signals:")
+        for bit in sig_bits:
+            lines.append("  · " + _esc(bit))
     if headlines:
         lines.append("headlines:")
         for h in headlines[:4]:
@@ -626,12 +704,20 @@ def fmt_close_summary(quote_bits: list, today_scored: list, stats: dict,
             t = (s.get("target_et") or "")[11:16]
             lines.append(f"  {t or '?'} lean {s.get('lean_side')} → "
                          f"{int(s['lean_pnl_usd']):+d}$/ct ({s.get('lean_exit')})")
+        # The lines above are each one contract on one call. The net is the
+        # sum across the day's calls — different horizons, different strikes,
+        # never held at the same time — so calling it "$/ct" claims a per-
+        # contract result that no single trade produced.
+        if len(over) > 1:
+            lines.append(f"  summed across {len(over)} calls "
+                         f"<i>(not one position)</i>")
         if net < 0:
-            lines.append(f"net {net:+d}$/ct — skipping won by ${-net}/ct per contract")
+            lines.append(f"net {net:+d}$ — skipping won by ${-net} per contract "
+                         f"of each call")
         elif net > 0:
-            lines.append(f"net {net:+d}$/ct — overriding would have won today")
+            lines.append(f"net {net:+d}$ — overriding would have won today")
         else:
-            lines.append("net $0/ct — the tape paid neither side")
+            lines.append("net $0 — the tape paid neither side")
     if paper and paper.get("closed"):
         wr = paper.get("win_rate")
         lines.append(
@@ -640,11 +726,13 @@ def fmt_close_summary(quote_bits: list, today_scored: list, stats: dict,
             + f"total {paper.get('total_pnl')} · n≥{paper.get('min_sample', 30)} before real money")
     if stats.get("n"):
         skill = stats.get("skill_vs_naive")
+        # every rate as a percentage: "dir 0.222" beside "skill -45%" read as
+        # two different kinds of number
         lines.append("record: n=" + str(stats["n"])
                      + (f" · MAE {stats.get('mae_pct')}%" if stats.get("mae_pct") is not None else "")
                      + (f" · skill {skill*100:+.0f}%" if skill is not None else "")
-                     + f" · dir {stats.get('direction_accuracy')}"
-                     + f" · 85% {stats.get('band85_hit_rate')}"
+                     + f" · dir {_pct(stats.get('direction_accuracy'))}"
+                     + f" · 85% {_pct(stats.get('band85_hit_rate'))}"
                      + (f" · Brier {stats.get('mean_brier')}" if stats.get("mean_brier") is not None else ""))
     if heal.get("drift_active"):
         lines.append("⚠️ regime drift detected — bands widened until it clears")
@@ -664,8 +752,14 @@ def fmt_paper_close(pos: dict, stats: dict | None = None) -> str:
     mark = "✅" if (pos.get("pnl") or 0) > 0 else "❌"
     reason = pos.get("exit_reason")
     tag = {"TAKE_PROFIT": "🎯 TP", "STOPPED": "🛑 STOP"}.get(reason, "📗")
+    # A percentage is not a result. "+62.0% net" on a $1.65 premium is $1.02 a
+    # share and "-100.0% net" is the whole premium gone; the trader sizes in
+    # dollars, and `pnl` (dollars per share, outlay = premium + friction) was
+    # already on the position and simply never printed.
+    pnl = pos.get("pnl")
+    money = f" · <b>{pnl:+.2f}$/sh</b>" if pnl is not None else ""
     line = (f"{emoji} paper <b>{_esc(side)} {_esc(pos.get('symbol'))}</b> "
-            f"{tag} {mark} {ret:+.1f}% net" if ret is not None else
+            f"{tag} {mark} {ret:+.1f}% net" + money if ret is not None else
             f"{emoji} paper {_esc(side)} {_esc(pos.get('symbol'))} {tag}")
     if reason:
         line += (f"\n{_esc(str(pos.get('spot')))} → {_esc(str(pos.get('actual')))} "
