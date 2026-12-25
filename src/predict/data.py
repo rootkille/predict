@@ -130,19 +130,46 @@ _CHAIN_TTL_S = 120.0
 # unbounded dict here is a slow leak with a stranger choosing the keys.
 _CHAIN_CACHE = TTLCache(lambda: _CHAIN_TTL_S)   # read at call time, not captured
 
+# the strike band is a fraction of spot with a dollar floor, not a flat $3:
+# $3 of a 743 index is 0.40%, of a $50 stock it is 6%, of a 6000 index 0.05% —
+# three different answers to "what counts as near the money". The floor keeps
+# cheap symbols bracketed by at least one strike either side.
+_CHAIN_BAND_PCT = 0.004
+_CHAIN_BAND_MIN = 3.0
+
+
+def strike_band_for(spot: float, override: float | None = None) -> float:
+    """How far from spot the near-ATM slice reaches, in dollars."""
+    if override is not None:
+        return float(override)
+    return max(_CHAIN_BAND_MIN, round(float(spot) * _CHAIN_BAND_PCT, 2))
+
 
 def fetch_chain_slice(symbol: str, spot: float | None,
-                      strike_band: int = 3) -> dict | None:
+                      strike_band: float | None = None) -> dict | None:
     """Near-ATM slice of the nearest-expiry chain: {strike, call/put bid·ask,
     iv, volume} for strikes within +/- strike_band of spot, plus the expiry.
+
+    strike_band defaults to strike_band_for(spot) — a fraction of spot with a
+    dollar floor, so the same call means "near the money" for a $50 stock and
+    for a 6000 index.
 
     Returns None on any failure — the chain is an enhancement to the verdict,
     never a dependency (the model-premium path must survive its absence)."""
     if not spot:
         return None
+    band = strike_band_for(spot, strike_band)
     hit = _CHAIN_CACHE.get(symbol)
     if hit is not MISSING:
-        return hit
+        # The rows in a cached slice were SELECTED around the spot it was
+        # fetched at. Handing that slice to a caller pricing at a price that
+        # has since moved outside the band returns rows that do not bracket
+        # the price the strike is being chosen for — and the ticket then
+        # reports "no quote" for a chain that does exist. Within the band the
+        # rows still cover it, so the cache still earns its 120s.
+        ref = hit.get("spot_ref")
+        if ref is None or abs(float(ref) - float(spot)) <= band:
+            return hit
     try:
         t = yf.Ticker(symbol)
         exps = t.options
@@ -156,7 +183,7 @@ def fetch_chain_slice(symbol: str, spot: float | None,
                 continue
             for _, r in df.iterrows():
                 k = float(r["strike"])
-                if abs(k - spot) > strike_band:
+                if abs(k - spot) > band:
                     continue
                 rows.append({
                     "strike": k,

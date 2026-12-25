@@ -8,7 +8,6 @@ logged and exits 0 so the scheduler isn't disturbed.
 from __future__ import annotations
 
 import csv
-import json
 import sys
 import traceback
 from datetime import datetime
@@ -56,50 +55,43 @@ def main() -> int:
                 try:
                     reply_to, chat = telegram.lookup_message_id(s.get("symbol"), s.get("target_et"))
                     telegram.send(telegram.fmt_grade(s, stats), chat_id=chat, reply_to=reply_to)
-                except Exception:
-                    pass
-        except Exception:
-            pass
+                except Exception as e:
+                    # one grade failing to post must not stop the others, but
+                    # it has to appear in the log: an unposted grade is a
+                    # silent hole in the accuracy record
+                    print(f"[{now:%H:%M:%S}] grade push failed for "
+                          f"{s.get('symbol')} {s.get('target_et')}: {e}")
+        except Exception as e:
+            print(f"[{now:%H:%M:%S}] telegram import failed: {e}")
 
-    # paper options loop — first the exit plan (TP/stop before target time),
-    # then settle anything whose target has passed. Pushes are deduped
-    # cross-process (fills.claim_push): the app's live exit watch settles the
-    # same position on its ~2-min cadence — the first claimer pushes, this
-    # pass stays silent. Reporter P&L lines ride every settlement.
+    # paper options loop — the exit plan (TP/stop before target time), then
+    # settle anything whose target has passed.
+    #
+    # This used to be a hand-copied version of fills.watch_exits, and the copy
+    # drifted: it called telegram.send(msg) with no chat_id and no reply_to, so
+    # a settlement this pass won the dedupe race for went to the default chat,
+    # unthreaded, instead of replying to the 🎯 in the chat the prediction was
+    # posted to. It also formatted an early TP/stop exit as a 📗 paper close
+    # rather than the 📟 SELL directive fills sends, and swallowed every push
+    # error in a bare `except: pass`. Delegation fixes all three at once and
+    # there is now one place that decides what a settlement message looks like.
     try:
-        from predict import options as opt, telegram, fills
-        early = opt.check_exits()
-        pstats = opt.stats()
-        for c in early:
+        from predict import fills
+        res = fills.watch_exits()
+        for c in res["exited"]:
             print(f"  {c.get('exit_reason')} paper {c['side']} {c['symbol']} "
                   f"@ {c.get('actual')}: {c.get('ret_pct')}% net "
                   f"(mark {c.get('mark')} vs prem {c.get('premium')})")
-            try:
-                if fills.claim_push(c, "early"):
-                    msg = telegram.fmt_paper_close(c, pstats)
-                    rows = fills.user_pnl_rows(c)
-                    if rows:
-                        msg += "\n" + telegram.fmt_user_rows(rows)
-                    telegram.send(msg)
-            except Exception:
-                pass
-        closed = opt.grade_open()
-        pstats = opt.stats()
-        for c in closed:
+        for c in res["matured"]:
             print(f"  📗 paper {c['side']} {c['symbol']}: {c.get('ret_pct')}% net "
                   f"(settle {c.get('settle')} vs prem {c.get('premium')} "
                   f"@ cost {c.get('cost_pct')}%)")
-            try:
-                if fills.claim_push(c, "mature"):
-                    msg = telegram.fmt_paper_close(c, pstats)
-                    rows = fills.user_pnl_rows(c)
-                    if rows:
-                        msg += "\n" + telegram.fmt_user_rows(rows)
-                    telegram.send(msg)
-            except Exception:
-                pass
     except Exception:
-        pass
+        # the scoring pass must not be disturbed by the paper loop, but a
+        # silent failure here meant no settlement was ever reported and the
+        # log said nothing — so say it
+        print(f"[{now:%H:%M:%S}] paper exit/settle pass FAILED:\n"
+              f"{traceback.format_exc()}")
 
     print(f"[{now:%H:%M:%S} ET] pass done | newly scored: {len(newly)}")
     for s in newly:

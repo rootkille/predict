@@ -424,3 +424,45 @@ def test_verdict_line_renders_in_budget_line(settings_file, paper_file):
     skip = telegram.fmt_prediction(
         _rec(prob=0.50, spot=742.0, chain=_budget_chain()), stats={})
     assert "in-budget" not in skip
+
+
+# --------------------------------------------------- the near-ATM strike band
+
+def test_the_strike_band_is_a_fraction_of_spot_with_a_dollar_floor():
+    """$3 flat means 0.40% of a 743 index, 6% of a $50 stock and 0.05% of a
+    6000 one — three different answers to "what counts as near the money".
+    The floor keeps the cheap symbol bracketed; the fraction keeps the big
+    index from being sliced to nothing."""
+    assert data.strike_band_for(743.0) == 3.0        # the floor wins here
+    assert data.strike_band_for(50.0) == 3.0         # ... and here
+    assert data.strike_band_for(3000.0) == 12.0      # 0.4% of a big index
+    assert data.strike_band_for(6000.0) == 24.0
+    # an explicit override still means what it says
+    assert data.strike_band_for(743.0, override=1.0) == 1.0
+
+
+def test_a_cached_slice_is_refused_when_spot_has_left_the_band(monkeypatch):
+    """The rows were selected around the spot the chain was fetched at. Hand
+    that slice to a caller pricing at a price outside the band and the rows do
+    not bracket the price the strike is chosen for — the ticket reports "no
+    quote" for a chain that does exist."""
+    from predict.cache import TTLCache
+    monkeypatch.setattr(data, "_CHAIN_CACHE", TTLCache(lambda: data._CHAIN_TTL_S))
+    _FakeTicker.made = 0
+    monkeypatch.setattr(data, "yf", _FakeYf)
+
+    first = data.fetch_chain_slice("^XSP", 742.4)
+    assert first["spot_ref"] == 742.4
+    assert _FakeTicker.made == 1
+
+    # a small move stays inside the band: the cache still earns its keep
+    data.fetch_chain_slice("^XSP", 743.1)
+    assert _FakeTicker.made == 1
+
+    # past the band the slice is stale for this price and must be refetched
+    # (746.0 is 3.6 from 742.4, outside the ±3 band; strikes 743 and 744 still
+    # fall inside 746±3, so the refetch yields rows rather than an empty slice)
+    refetched = data.fetch_chain_slice("^XSP", 746.0)
+    assert _FakeTicker.made == 2
+    assert refetched["spot_ref"] == 746.0
+    assert {r["strike"] for r in refetched["rows"]} == {743.0, 744.0}
