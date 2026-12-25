@@ -48,10 +48,42 @@ def test_horizon_relative_clamps_to_close():
     now2 = datetime(2026, 12, 23, 15, 0, tzinfo=ET)
     h2 = features.parse_horizon("30m", now2)
     assert "T15:30" in h2["target_et"] and "clamped" not in h2["label"]
-    # after the close there is nothing to clamp to (target stays wall-clock)
+    # After the close there is no tape left to measure against. The old
+    # behaviour kept the wall-clock target (17:00, ZERO trading minutes ahead),
+    # which made the horizon sigma round to nothing and the record come out
+    # with no bands at all. It now rolls to the next opening bell.
     now3 = datetime(2026, 12, 23, 16, 30, tzinfo=ET)
     h3 = features.parse_horizon("30m", now3)
-    assert "T17:00" in h3["target_et"]
+    assert "T10:00" in h3["target_et"]          # next session, 09:30 + 30m
+    assert h3["trading_minutes_ahead"] == 30.0
+    assert "next session" in h3["label"]
+
+
+def test_horizon_on_a_holiday_is_not_degenerate():
+    """2026-12-25 is a full closure. "30m" asked then used to land 30 minutes
+    later on the holiday with 0 trading minutes ahead — a horizon with no
+    length, so no bands."""
+    hol = datetime(2026, 12, 25, 10, 0, tzinfo=ET)
+    h = features.parse_horizon("30m", hol)
+    assert h["trading_minutes_ahead"] == 30.0
+    assert "2026-12-28" in h["target_et"]       # the next trading day
+
+
+def test_horizon_before_the_open_counts_from_the_bell():
+    now = datetime(2026, 12, 28, 7, 15, tzinfo=ET)
+    h = features.parse_horizon("30m", now)
+    assert "T10:00" in h["target_et"]           # 09:30 + 30m, not 07:45
+    assert h["trading_minutes_ahead"] == 30.0
+
+
+def test_unrecognized_horizon_raises_instead_of_defaulting():
+    """'banana' used to fall through to "close in 1 d" — a confident
+    prediction for a question nobody asked."""
+    import pytest
+    now = datetime(2026, 12, 28, 10, 0, tzinfo=ET)
+    for bad in ("banana", "clos", "x1", "soon", "30"):
+        with pytest.raises(ValueError):
+            features.parse_horizon(bad, now)
 
 
 def test_trading_minutes_skip_weekend():

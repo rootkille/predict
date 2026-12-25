@@ -50,13 +50,37 @@ MARKET_OPEN_MIN = 9 * 60 + 30    # 09:30
 MARKET_CLOSE_MIN = 16 * 60       # 16:00
 TRADING_MINUTES_PER_DAY = MARKET_CLOSE_MIN - MARKET_OPEN_MIN  # 390
 
-# --- market calendar (US equities) ---
+# --- market calendar (US equities, NYSE) ---
+# Source: nyse.com/markets/hours-calendars, "All NYSE markets observe U.S.
+# holidays as listed below for 2026, 2027, and 2028."
+#
+# These were wrong before, and wrongly in the expensive direction: 2026-07-03
+# and 2026-11-26 were listed as HALF days when both are full closures, and
+# every other 2026 holiday was missing. A full closure read as a live session
+# with a 13:00 bell means the scheduler analyzed a day with no tape at all.
+#
 # Early-close (13:00 ET) sessions. Unknown dates fall back to the regular
 # Mon-Fri 09:30-16:00 session; extend these sets as the calendar is known.
-HALF_DAYS = {"2026-07-03", "2026-11-26", "2026-12-24"}
+HALF_DAYS = {
+    "2026-11-27",  # day after Thanksgiving
+    "2026-12-24",  # Christmas Eve
+    "2027-11-26",  # day after Thanksgiving
+    # 2027-12-24 is NOT here: it is the observed Christmas holiday itself
+}
 # Full closure days (NYSE schedule).
 MARKET_HOLIDAYS = {
+    # 2026
+    "2026-01-01",  # New Year's Day
+    "2026-01-19",  # MLK Day
+    "2026-02-16",  # Washington's Birthday
+    "2026-04-03",  # Good Friday
+    "2026-05-25",  # Memorial Day
+    "2026-06-19",  # Juneteenth
+    "2026-07-03",  # Independence Day (observed; Jul 4 is a Saturday)
+    "2026-09-07",  # Labor Day
+    "2026-11-26",  # Thanksgiving
     "2026-12-25",  # Christmas
+    # 2027
     "2027-01-01",  # New Year's Day
     "2027-01-18",  # MLK Day
     "2027-02-15",  # Presidents' Day
@@ -69,6 +93,10 @@ MARKET_HOLIDAYS = {
     "2027-12-24",  # Christmas (observed; Dec 25 is a Saturday)
 }
 
+# Last year this calendar actually covers. Past it, every weekday looks like a
+# normal trading day — silently wrong, and loudly wrong on the holidays.
+CALENDAR_THROUGH = "2027-12-31"
+
 
 def session_close_min(d) -> int:
     """Close time as minutes-from-midnight for date `d` (13:00 on half days)."""
@@ -77,6 +105,15 @@ def session_close_min(d) -> int:
 
 def is_trading_day(d) -> bool:
     return d.weekday() < 5 and d.isoformat() not in MARKET_HOLIDAYS
+
+
+def calendar_is_stale(d) -> bool:
+    """True once `d` is past the last year this calendar covers.
+
+    Callers surface this rather than letting an unknown December look like an
+    ordinary trading day."""
+    return d.isoformat() > CALENDAR_THROUGH
+
 
 TRADING_DAYS_PER_YEAR = 252
 

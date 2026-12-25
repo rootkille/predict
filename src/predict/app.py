@@ -13,6 +13,7 @@ from pydantic import BaseModel
 from . import analyze as analyze_mod
 from . import config
 from . import data as data_mod
+from . import features as features_mod
 from . import quality as quality_mod
 from . import watchlist as watchlist_mod
 
@@ -220,17 +221,36 @@ def index():
     return INDEX.read_text()
 
 
+def _fail(route: str, e: BaseException) -> JSONResponse:
+    """500 without the traceback.
+
+    These routes are bound to 0.0.0.0, so echoing str(e) put local file paths,
+    SQL fragments and upstream response bodies in front of anyone who could
+    reach the port. The detail still goes to the console, keyed by route."""
+    print(f"[api] {route} failed: {type(e).__name__}: {e}", flush=True)
+    return JSONResponse({"error": f"{route} failed ({type(e).__name__})"},
+                        status_code=500)
+
+
 @app.post("/api/analyze")
 def api_analyze(req: AnalyzeRequest):
     symbol = req.symbol.strip().upper()
     if not symbol:
         return JSONResponse({"error": "symbol required"}, status_code=400)
+    horizon = (req.horizon or "close").strip() or "close"
     try:
-        record = analyze_mod.analyze(symbol, req.horizon.strip() or "close",
+        # validated BEFORE the run: an unparseable horizon used to fall through
+        # to "close in 1 d", so a typo produced a confident prediction for a
+        # different question. Now it is a 400 the caller can see.
+        features_mod.parse_horizon(horizon)
+    except ValueError as e:
+        return JSONResponse({"error": str(e)}, status_code=400)
+    try:
+        record = analyze_mod.analyze(symbol, horizon,
                                      mode=(req.mode or "live").strip().lower())
         return record
     except Exception as e:
-        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+        return _fail("/api/analyze", e)
 
 
 @app.get("/api/history")
@@ -314,7 +334,7 @@ def api_score():
         results = analyze_mod.scoring.score_all()
         return {"scored": results, "stats": analyze_mod.scoring.calibration_stats()}
     except Exception as e:
-        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+        return _fail("/api/score", e)
 
 
 @app.get("/api/calibration")
@@ -323,7 +343,7 @@ def api_calibration():
     try:
         return analyze_mod.scoring.calibration_stats()
     except Exception as e:
-        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+        return _fail("/api/calibration", e)
 
 
 @app.get("/api/quality")
@@ -332,7 +352,7 @@ def api_quality(symbol: str):
     try:
         return analyze_mod.quality.full_quality_report(symbol.strip().upper())
     except Exception as e:
-        return JSONResponse({"error": f"{type(e).__name__}: {e}"}, status_code=500)
+        return _fail("/api/quality", e)
 
 
 @app.get("/api/selfhealing")
@@ -349,7 +369,7 @@ def api_selfhealing(symbol: str | None = None):
             pass
         return out
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return _fail("/api/selfhealing", e)
 
 
 @app.get("/api/selfhealing/all")
@@ -359,7 +379,7 @@ def api_selfhealing_all():
         from . import adaptive
         return adaptive.all_summaries()
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return _fail("/api/selfhealing/all", e)
 
 
 # ---------------------------------------------------------------- settings page
@@ -379,7 +399,7 @@ def api_settings_patch(req: SettingsPatch):
         settings_mod.save(req.model_dump(exclude_none=True))
         return settings_mod.public_view()
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return _fail("/api/settings", e)
 
 
 @app.post("/api/settings/telegram/test")
@@ -401,7 +421,7 @@ def api_telegram_chats():
     try:
         return {"chats": telegram.discover_chats()}
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return _fail("/api/settings/telegram/chats", e)
 
 
 @app.get("/api/settings/telegram/resolve")
@@ -443,7 +463,7 @@ def api_calibration_reset(req: CalibrationResetRequest):
                     archived.append(str(dest.name))
         return {"reset": reset_what, "archived": archived}
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return _fail("/api/settings/calibration/reset", e)
 
 
 def _lan_ips() -> list[str]:
@@ -523,7 +543,7 @@ def api_accuracy(limit: int = 50):
             rows = list(csv.DictReader(f))
         return {"rows": rows[-limit:]}
     except Exception as e:
-        return JSONResponse({"error": str(e)}, status_code=500)
+        return _fail("/api/accuracy", e)
 
 
 def _infer_market_state(now_et):
@@ -632,7 +652,7 @@ def api_session(symbol: str):
         from . import session as session_mod
         return session_mod.board(symbol)
     except Exception as e:
-        return JSONResponse({"symbol": symbol, "error": str(e)}, status_code=500)
+        return JSONResponse({"symbol": symbol, "error": "lookup failed"}, status_code=500)
 
 
 @app.get("/api/tracking")

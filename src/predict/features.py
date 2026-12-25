@@ -34,16 +34,7 @@ def parse_horizon(horizon: str, now_et: datetime | None = None) -> dict:
     m3 = re.match(r"^(\d+)\s*(m|min|mins|h|hr|hour)s?$", h)
     if m3:
         n_mins = int(m3.group(1)) * (60 if m3.group(2)[0] == "h" else 1)
-        target = now_et + timedelta(minutes=n_mins)
-        label = f"in {n_mins} min"
-        # never target past today's close: a 15:33 "30m" call means the close
-        # (half days close at 13:00; after the bell there is nothing to clamp to)
-        cm = config.session_close_min(now_et.date())
-        close_today = now_et.replace(hour=cm // 60, minute=cm % 60,
-                                     second=0, microsecond=0)
-        if now_et < close_today and target > close_today:
-            target = close_today
-            label = f"in {n_mins} min (clamped to {cm // 60:02d}:{cm % 60:02d} close)"
+        target, label = _relative_in_session(now_et, n_mins)
 
     # explicit clock time today, e.g. "12:30" or "12:30pm" or "12:30 ET"
     m = re.match(r"^(\d{1,2})(?::(\d{2}))?\s*(am|pm)?( et)?$", h)
@@ -76,8 +67,14 @@ def parse_horizon(horizon: str, now_et: datetime | None = None) -> dict:
     else:
         # Nd / Nw / Nmo
         m2 = re.match(r"^(\d+)\s*(d|w|mo|day|week|month)", h)
-        n = int(m2.group(1)) if m2 else 1
-        unit = (m2.group(2) if m2 else "d")
+        if not m2:
+            # An unrecognized string used to fall through to "1 day" here: the
+            # n stayed at its default and the unit at "d". A typo in a horizon
+            # therefore produced a confident, plausible, completely different
+            # prediction instead of an error.
+            raise ValueError(f"unrecognized horizon format: {horizon!r}")
+        n = int(m2.group(1))
+        unit = m2.group(2)
         days = {"d": 1, "day": 1, "w": 5, "week": 5, "mo": 21, "month": 21}[unit] * n
         target = _session_close_ahead(now_et, days)
         label = f"close in {n} {unit}"
@@ -104,6 +101,59 @@ def parse_horizon(horizon: str, now_et: datetime | None = None) -> dict:
         "trading_days_ahead": round(trading_days, 3),
         "intraday_factor": u_factor,
     }
+
+
+def _session_bounds(d) -> tuple[datetime, datetime]:
+    """(open, close) as ET datetimes for trading day `d`."""
+    o, c = config.MARKET_OPEN_MIN, config.session_close_min(d)
+    day = datetime(d.year, d.month, d.day, tzinfo=ET)
+    return (day + timedelta(minutes=o), day + timedelta(minutes=c))
+
+
+def _next_session_start(now_et: datetime) -> datetime:
+    """The opening bell of the next session that actually has a tape.
+
+    A weekday that is not in the calendar is skipped too, so a holiday never
+    becomes the anchor for an intraday horizon."""
+    d = now_et.date()
+    open_t, _ = _session_bounds(d)
+    if config.is_trading_day(d) and now_et < open_t:
+        return open_t                      # pre-market on a live session day
+    d = d + timedelta(days=1)
+    while not config.is_trading_day(d):
+        d = d + timedelta(days=1)
+    return _session_bounds(d)[0]
+
+
+def _relative_in_session(now_et: datetime, n_mins: int) -> tuple[datetime, str]:
+    """Target for "N minutes from now", measured in TRADING minutes.
+
+    Wall-clock arithmetic here produced degenerate horizons. "30m" asked at
+    17:00, on a weekend, or on a holiday landed 30 minutes later with ZERO
+    trading minutes ahead; the sigma that follows from a zero-length horizon
+    rounds to nothing, and the record comes out with no bands at all. Rolling
+    the anchor to the next opening bell makes "30m" mean what a trader means
+    by it — half an hour into the session that is actually being traded.
+    """
+    d = now_et.date()
+    if not config.is_trading_day(d) or now_et >= _session_bounds(d)[1]:
+        base = _next_session_start(now_et)
+        target = base + timedelta(minutes=n_mins)
+        opened, close_t = _session_bounds(base.date())
+        if target > close_t:
+            target = close_t
+            return (target, f"in {n_mins} min (clamped to the "
+                            f"{base:%Y-%m-%d} close)")
+        roll = "" if base.date() == d else f" (next session {base:%a %m-%d})"
+        return (target, f"in {n_mins} min{roll}")
+
+    open_t, close_t = _session_bounds(d)
+    base = max(now_et, open_t)             # before the bell: count from 09:30
+    target = base + timedelta(minutes=n_mins)
+    if target > close_t:
+        return (close_t, f"in {n_mins} min (clamped to the "
+                         f"{close_t:%H:%M} close)")
+    return (target, f"in {n_mins} min")
 
 
 def _add_trading_days(dt: datetime, n: int) -> datetime:
