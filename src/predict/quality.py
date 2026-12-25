@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from . import config
+from .cache import TTLCache, MISSING
 
 import yfinance as yf
 
@@ -27,27 +28,46 @@ BRIDGE_MAP = {
 
 MAX_LAG_MIN = 10  # a feed older than this during market hours is "lagging"
 
+# How old the PROXY's last bar may be before a bridged price stops being a
+# price. Looser than MAX_LAG_MIN because the bridge is a fallback and a 1-min
+# index feed is legitimately sparse — but bounded, because "bridged" is a
+# provenance label, not a freshness guarantee, and nothing downstream could
+# tell a live bridge from yesterday's.
+BRIDGE_MAX_AGE_MIN = 45
+
+
+def _in_session(when: datetime) -> bool:
+    """Is `when` inside a trading session, counted from the open to the post-
+    close settle margin? Half days and holidays come from the same calendar
+    everything else uses."""
+    win = config.session_window_min(when.date())
+    if win is None:
+        return False
+    m = when.hour * 60 + when.minute
+    return win[0] <= m <= win[1]
+
 # short-TTL cache: a board refresh asks for the same 1-min feed several times
 # (levels, slot moves, feed check, bridge). 15s is far inside any decision
 # cadence (board polls 2 min, predictions 30 min) and dedupes the fetches.
 _BARS_TTL_S = 15.0
-_bars_cache: dict = {}
+# Bounded and evicting: the symbol is a URL query parameter, so this dict was
+# growing without limit on keys a stranger could choose.
+_bars_cache = TTLCache(_BARS_TTL_S)
 
 
 def minute_bars(symbol: str, period: str = "1d", use_cache: bool = True):
-    import time
     key = (symbol.upper(), period)
     if use_cache:
         hit = _bars_cache.get(key)
-        if hit and time.monotonic() - hit[0] < _BARS_TTL_S:
-            return hit[1]
+        if hit is not MISSING:
+            return hit
     h = yf.Ticker(symbol).history(period=period, interval="1m")
     if h.empty:
         h = None
     else:
         h.index = h.index.tz_convert(ET)
     if use_cache:
-        _bars_cache[key] = (time.monotonic(), h)
+        _bars_cache.set(key, h)
     return h
 
 
@@ -224,7 +244,19 @@ def bridged_price(symbol: str, target: datetime | None = None) -> tuple[float | 
     symbol has no 1-min feed at all — an index Yahoo doesn't stream intraday —
     falls back to the daily-close basis, so the bridge still repairs the price
     from the proxy's live path. Returns (price, method-note).
-    """
+
+    The bridge is only as live as the proxy it rides on, and this had no guard
+    for that while realized_vol_pct() two functions up refuses a tape older
+    than MAX_LAG_MIN. A dead proxy feed meant cand.Close.iloc[-1] was an older
+    print, returned as "the live bridged price", shown in the topbar at 34px
+    with no marker, and used to anchor the analysis. Returning None is the
+    honest answer: the caller falls back to the native feed and says it is
+    lagging, which is a thing the UI knows how to show.
+
+    The guard applies only DURING a session. Overnight, on a weekend or on a
+    holiday the last bar of the previous session IS the right answer, and an
+    unconditional age check would have switched bridging off for every hour the
+    market is shut — which is most of the time this tool runs."""
     target = target or datetime.now(ET)
     bridge = BRIDGE_MAP.get(symbol.upper())
     if not bridge:
@@ -236,6 +268,10 @@ def bridged_price(symbol: str, target: datetime | None = None) -> tuple[float | 
         cand = hb[hb.index <= target + timedelta(minutes=1)]
         if cand.empty:
             return None, None
+        if _in_session(target):
+            age_min = (target - cand.index[-1]).total_seconds() / 60.0
+            if age_min > BRIDGE_MAX_AGE_MIN:
+                return None, None
         proxy_price = float(cand.Close.iloc[-1])
         ratio, note = _bridge_ratio(symbol, bridge)
         if ratio is None:

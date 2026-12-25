@@ -52,6 +52,27 @@ _BATCH_JOBS = {
 }
 
 
+def _fired_key(v) -> str | None:
+    """A last-fired marker as a comparable string.
+
+    Accepts the datetime/date objects this function used to keep in memory AND
+    the strings the persisted state file holds, because a marker that only
+    matches the type it was written in is not a marker: after a restart every
+    comparison was string != date, which is always true, so every job re-fired
+    and the 09:00 brief went to Telegram twice.
+
+    strftime rather than isoformat: the offset moves across a DST boundary, and
+    a marker that changes meaning when the clocks do would re-fire a job."""
+    from datetime import date as _date, datetime as _datetime
+    if v is None:
+        return None
+    if isinstance(v, _datetime):
+        return v.strftime("%Y-%m-%dT%H:%M:%S")
+    if isinstance(v, _date):
+        return v.strftime("%Y-%m-%d")
+    return str(v)
+
+
 def scheduler_due(now_et, last: dict) -> list[tuple[str, object]]:
     """Which batch jobs are due at `now_et`, given last-fired markers.
 
@@ -65,14 +86,14 @@ def scheduler_due(now_et, last: dict) -> list[tuple[str, object]]:
     due: list[tuple[str, object]] = []
     slot = now_et.replace(minute=0 if now_et.minute < 30 else 30,
                           second=0, microsecond=0)
-    if last.get("score") != slot:
+    if _fired_key(last.get("score")) != _fired_key(slot):
         due.append(("score", slot))
     if now_et.weekday() < 5:  # Mon-Fri; holidays handled by the scripts' guard
         if (now_et >= now_et.replace(hour=16, minute=15, second=0, microsecond=0)
-                and last.get("digest") != now_et.date()):
+                and _fired_key(last.get("digest")) != _fired_key(now_et.date())):
             due.append(("digest", now_et.date()))
         if (now_et >= now_et.replace(hour=9, minute=0, second=0, microsecond=0)
-                and last.get("brief") != now_et.date()):
+                and _fired_key(last.get("brief")) != _fired_key(now_et.date())):
             due.append(("brief", now_et.date()))
     return due
 
@@ -87,27 +108,48 @@ def _scheduler_loop() -> None:
     import time
     from datetime import datetime
     from zoneinfo import ZoneInfo
-    from . import config
+    from . import atomicio, config
     ET = ZoneInfo("America/New_York")
     root = config.DATA_DIR.parent
     logs = root / "logs"
     logs.mkdir(exist_ok=True)
     print("[scheduler] batch-job thread started — score :00/:30 · "
           "digest 16:15 · brief 09:00 (ET)", flush=True)
-    last: dict = {}
+    # "Which slot has this job already run" used to live in a dict that died
+    # with the process. A restart at 09:05 re-ran the 09:00 morning brief and
+    # pushed it to Telegram a second time; the digest did the same at 16:20.
+    # Persisted, a restart resumes the day instead of replaying it.
+    state_file = logs / "scheduler_state.json"
+    last: dict = atomicio.read_json_or_default(state_file, {}) or {}
+    if not isinstance(last, dict):
+        last = {}
+    running: dict = {}
     while True:
         time.sleep(30)
         try:
             now = datetime.now(ET)
+            # reap: a job that exited non-zero is a job that silently did
+            # nothing, and until now the only record of that was in a log
+            # nobody reads until the numbers stop arriving.
+            for job in list(running):
+                rc = running[job].poll()
+                if rc is None:
+                    continue
+                del running[job]
+                if rc != 0:
+                    print(f"[scheduler] {job} exited {rc} — see the job log",
+                          flush=True)
             for job, key in scheduler_due(now, last):
-                last[job] = key
+                last[job] = _fired_key(key)     # store the comparable form
+                atomicio.write_json(state_file, last)
                 script = _BATCH_JOBS[job]
                 logfile = (config.DATA_DIR / "scoring_pass.log" if job == "score"
                            else logs / f"{job}.log")
                 try:
                     with open(logfile, "a") as lf:
-                        subprocess.Popen([sys.executable, script],
-                                         stdout=lf, stderr=lf, cwd=str(root))
+                        running[job] = subprocess.Popen(
+                            [sys.executable, script],
+                            stdout=lf, stderr=lf, cwd=str(root))
                     print(f"[scheduler] spawned {job} ({now:%H:%M:%S} ET)",
                           flush=True)
                 except Exception as e:

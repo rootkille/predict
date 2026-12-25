@@ -538,7 +538,10 @@ def fmt_morning_brief(q: dict, sig_bits: list, rec_json: dict | None,
             lines.append(f"thesis: {_esc(str(rec_json['thesis'])[:90])}")
         rng = rec_json.get("close_range")
         if isinstance(rng, list) and len(rng) == 2:
-            lines.append(f"close range est: {rng[0]} – {rng[1]}")
+            # The one LLM-derived field in this block that was not escaped.
+            # Messages go out in HTML parse mode: an unescaped "<" is a
+            # parse error that drops the whole push, not just the field.
+            lines.append(f"close range est: {_esc(str(rng[0]))} – {_esc(str(rng[1]))}")
         cats = rec_json.get("catalysts") or []
         if cats:
             lines.append("catalysts: " + " · ".join(_esc(str(c)[:45]) for c in cats[:3]))

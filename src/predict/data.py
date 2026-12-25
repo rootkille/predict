@@ -12,6 +12,7 @@ import feedparser
 import yfinance as yf
 
 from . import config
+from .cache import TTLCache, MISSING
 
 
 def _http_get(url: str, timeout: int = 15) -> bytes:
@@ -124,8 +125,10 @@ def fetch_atm_iv(symbol: str) -> float | None:
 #      latest_signals()) from hammering Yahoo — one fetch per window, shared
 #      by every consumer.
 
-_CHAIN_CACHE: dict = {}          # symbol -> (monotonic_ts, payload)
 _CHAIN_TTL_S = 120.0
+# symbol -> payload. Bounded: the key arrives as a URL query parameter, so an
+# unbounded dict here is a slow leak with a stranger choosing the keys.
+_CHAIN_CACHE = TTLCache(lambda: _CHAIN_TTL_S)   # read at call time, not captured
 
 
 def fetch_chain_slice(symbol: str, spot: float | None,
@@ -137,11 +140,9 @@ def fetch_chain_slice(symbol: str, spot: float | None,
     never a dependency (the model-premium path must survive its absence)."""
     if not spot:
         return None
-    import time
-    now = time.monotonic()
     hit = _CHAIN_CACHE.get(symbol)
-    if hit and now - hit[0] < _CHAIN_TTL_S:
-        return hit[1]
+    if hit is not MISSING:
+        return hit
     try:
         t = yf.Ticker(symbol)
         exps = t.options
@@ -173,9 +174,14 @@ def fetch_chain_slice(symbol: str, spot: float | None,
         payload = {"symbol": symbol, "expiry": expiry, "spot_ref": round(float(spot), 2),
                    "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                    "source": "yahoo-chain", "rows": rows}
-        _CHAIN_CACHE[symbol] = (now, payload)
+        _CHAIN_CACHE.set(symbol, payload)
         return payload
-    except Exception:
+    except Exception as e:
+        # The chain is an enhancement and must never break an analysis — but a
+        # silent None here is indistinguishable from "Yahoo has no chain for
+        # this symbol", and it cost an afternoon to find a bug hiding behind
+        # exactly this line. The caller still gets None; the log learns why.
+        print(f"[chain] {symbol} fetch failed: {type(e).__name__}: {e}", flush=True)
         return None
 
 

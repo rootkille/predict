@@ -28,8 +28,14 @@ def _no_network_rv(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _fresh_chain_cache(monkeypatch):
-    """The TTL cache is module state — every test starts with an empty one."""
-    monkeypatch.setattr(data, "_CHAIN_CACHE", {})
+    """The TTL cache is module state — every test starts with an empty one.
+
+    A real TTLCache, not a bare dict: swapping in a dict made .get() return
+    None instead of the MISSING sentinel and .set() raise AttributeError, and
+    fetch_chain_slice swallows every exception, so the chain silently came back
+    None in every test that used it."""
+    from predict.cache import TTLCache
+    monkeypatch.setattr(data, "_CHAIN_CACHE", TTLCache(lambda: data._CHAIN_TTL_S))
 
 
 @pytest.fixture

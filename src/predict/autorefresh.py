@@ -121,6 +121,12 @@ def run_due(now_et: datetime | None = None, source: str = "auto") -> list[str]:
     slot if it is due. Returns log lines. Never raises: per-symbol failures
     are logged (and alerted on Telegram) like the old intraday script."""
     now_et = now_et or datetime.now(ET)
+    # Prune BEFORE the session gate. The lock for a slot is deliberately kept
+    # for a few hours so the other scheduler cannot re-run it, but pruning only
+    # happened on a tick that got past in_session() — so every lock written
+    # after the bell, and every one written on a holiday, stayed on disk until
+    # the next session happened to tick.
+    _prune_locks()
     if not in_session(now_et):
         return []
     from . import analyze, telegram, watchlist
@@ -162,5 +168,4 @@ def run_due(now_et: datetime | None = None, source: str = "auto") -> list[str]:
                         f"{symbol} intraday prediction failed: {e}"))
                 except Exception:
                     pass
-    _prune_locks()
     return out

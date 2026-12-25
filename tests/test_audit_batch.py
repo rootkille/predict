@@ -204,3 +204,133 @@ def test_z_85_is_the_real_quantile():
     assert abs(validate.Z_85 - 1.4395) < 1e-3
     # Φ(Z_85) must be 0.925 — 7.5% in the upper tail, 85% between the tails.
     assert abs(0.5 * (1 + math.erf(validate.Z_85 / math.sqrt(2))) - 0.925) < 1e-3
+
+# ------------------------------------------------------------ TTL cache
+
+def test_cache_is_bounded_and_evicts():
+    """The chain and bars caches were plain dicts keyed by a URL query
+    parameter, with no eviction — a slow leak with a stranger choosing keys."""
+    from predict.cache import TTLCache, MISSING
+    t = TTLCache(1000.0, max_entries=4)
+    for i in range(50):
+        t.set(f"k{i}", i)
+    assert len(t) == 4
+    assert t.get("k0") is MISSING          # the oldest is gone
+    assert t.get("k49") == 49
+
+
+def test_cache_remembers_a_none_value():
+    """minute_bars caches None for "the feed returned nothing". If a cached
+    miss looked like no entry, a dead feed would be re-fetched every 15s from
+    a 2-minute board poll — the exact hammering the cache exists to stop."""
+    from predict.cache import TTLCache, MISSING
+    t = TTLCache(1000.0)
+    t.set("dead", None)
+    assert t.get("dead") is None
+    assert t.get("dead") is not MISSING
+
+
+def test_cache_ttl_is_read_at_call_time():
+    from predict.cache import TTLCache, MISSING
+    ttl = [1000.0]
+    t = TTLCache(lambda: ttl[0])
+    t.set("k", 1)
+    assert t.get("k") == 1
+    ttl[0] = 0.0
+    assert t.get("k") is MISSING
+
+
+# ------------------------------------------------- scheduler restart safety
+
+def test_a_restarted_scheduler_does_not_replay_the_morning_brief():
+    """The last-fired markers lived in a dict that died with the process, so a
+    restart at 09:05 ran the 09:00 brief again and pushed it to Telegram a
+    second time. The markers are persisted now, and a persisted marker is a
+    STRING — comparing it against a date object is always unequal, which is
+    how the bug would have come straight back."""
+    from predict.app import _fired_key, scheduler_due
+    noon = datetime(2026, 12, 28, 9, 5, tzinfo=ET)
+    fresh = dict(scheduler_due(noon, {}))
+    assert "brief" in fresh
+    # what the state file looks like after that fire, read back from JSON
+    persisted = {j: _fired_key(k) for j, k in fresh.items()}
+    assert persisted["brief"] == "2026-12-28"
+    after = dict(scheduler_due(noon, persisted))
+    assert "brief" not in after and "digest" not in after
+
+
+def test_fired_keys_ignore_the_utc_offset():
+    """A marker built with isoformat() carries the offset, so one written
+    before the clocks change would stop matching after it and re-fire."""
+    from datetime import timezone
+    from predict.app import _fired_key
+    winter = datetime(2026, 1, 20, 9, 0, tzinfo=timezone(timedelta(hours=-5)))
+    summer = datetime(2026, 1, 20, 9, 0, tzinfo=timezone(timedelta(hours=-4)))
+    assert _fired_key(winter) == _fired_key(summer) == "2026-01-20T09:00:00"
+
+
+def test_fired_key_accepts_what_the_state_file_holds():
+    from predict.app import _fired_key
+    from datetime import date
+    assert _fired_key("2026-12-28") == "2026-12-28"
+    assert _fired_key(date(2026, 12, 28)) == "2026-12-28"
+    assert _fired_key(None) is None
+
+
+# ------------------------------------------------------------ bridge age
+
+def _bars(close, when):
+    import pandas as pd
+    return pd.DataFrame({"Open": [close], "High": [close], "Low": [close],
+                         "Close": [close], "Volume": [1.0]},
+                        index=pd.DatetimeIndex([when], tz=ET))
+
+
+@pytest.fixture
+def bridge_env(monkeypatch):
+    """A session-shaped "now" so the staleness guard is actually exercised —
+    outside a session the guard is deliberately off."""
+    from predict import quality
+    # Mon 2026-12-28 10:30 ET, inside the session window
+    now = datetime(2026, 12, 28, 10, 30, tzinfo=ET)
+    monkeypatch.setattr(quality.config, "session_window_min",
+                        lambda d: (9 * 60 + 25, 16 * 60 + 30))
+    return quality, now
+
+
+def test_a_dead_proxy_feed_does_not_become_a_live_price(bridge_env, monkeypatch):
+    """bridged_price had no staleness guard while realized_vol_pct() two
+    functions up refuses a tape older than MAX_LAG_MIN. A dead proxy meant an
+    old print returned as "the live bridged price", shown at 34px, with no
+    marker, and used to anchor the analysis."""
+    quality, now = bridge_env
+    monkeypatch.setattr(quality, "minute_bars",
+                        lambda s, period="1d", use_cache=True: _bars(
+                            738.0, now - timedelta(minutes=quality.BRIDGE_MAX_AGE_MIN + 30)))
+    monkeypatch.setattr(quality, "_bridge_ratio", lambda s, b: (1.0, "test"))
+    price, method = quality.bridged_price("^XSP", target=now)
+    assert price is None and method is None
+
+
+def test_a_fresh_proxy_still_bridges(bridge_env, monkeypatch):
+    quality, now = bridge_env
+    monkeypatch.setattr(quality, "minute_bars",
+                        lambda s, period="1d", use_cache=True: _bars(738.0, now - timedelta(minutes=2)))
+    monkeypatch.setattr(quality, "_bridge_ratio", lambda s, b: (1.003, "test"))
+    price, method = quality.bridged_price("^XSP", target=now)
+    assert price == pytest.approx(740.21, rel=1e-3)
+    assert "test" in method
+
+
+def test_the_guard_is_off_outside_the_session(bridge_env, monkeypatch):
+    """Overnight, on a weekend and on a holiday the last bar of the previous
+    session IS the right answer. An unconditional age check would have switched
+    bridging off for most of the hours this tool runs."""
+    quality, _ = bridge_env
+    night = datetime(2026, 12, 28, 23, 0, tzinfo=ET)
+    monkeypatch.setattr(quality.config, "session_window_min", lambda d: None)
+    monkeypatch.setattr(quality, "minute_bars",
+                        lambda s, period="1d", use_cache=True: _bars(
+                            738.0, night - timedelta(hours=9)))
+    monkeypatch.setattr(quality, "_bridge_ratio", lambda s, b: (1.0, "test"))
+    assert quality.bridged_price("^XSP", target=night)[0] == pytest.approx(738.0)
