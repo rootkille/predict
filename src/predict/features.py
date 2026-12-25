@@ -49,16 +49,23 @@ def parse_horizon(horizon: str, now_et: datetime | None = None) -> dict:
             hour = 0
         if hour > 23 or minute > 59:
             raise ValueError(f"unrecognized horizon format: {horizon!r}")
-        target = now_et.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if target <= now_et:  # time already passed today -> roll to next trading day
-            target = _add_trading_days(target, 1)
+        target, rolled = _next_session_at(now_et, hour, minute)
         label = f"{hour:02d}:{minute:02d} ET"
+        if rolled:
+            label += f" (next session {target:%a %m-%d})"
 
     elif h in ("close", "today", ""):
-        cm = config.session_close_min(now_et.date())
-        target = now_et.replace(hour=cm // 60, minute=cm % 60,
-                                second=0, microsecond=0)
-        label = f"today's close ({cm // 60:02d}:{cm % 60:02d} ET)"
+        # "today's close" has to mean a session that has a tape. Asked on a
+        # holiday, or after the bell on a trading day, the naive reading is a
+        # target in the past or on a closed day — zero trading minutes ahead,
+        # a sigma that rounds to nothing, and a record with no bands.
+        cm0 = config.session_close_min(now_et.date())
+        target, rolled = _next_session_at(now_et, cm0 // 60, cm0 % 60)
+        # the session it landed on may be a HALF day, so re-read the bell there
+        cm = config.session_close_min(target.date())
+        target = target.replace(hour=cm // 60, minute=cm % 60)
+        label = (f"today's close ({cm // 60:02d}:{cm % 60:02d} ET)" if not rolled
+                 else f"{target:%a %m-%d} close ({cm // 60:02d}:{cm % 60:02d} ET)")
 
     elif "tomorrow" in h:
         target = _session_close_ahead(now_et, 1)
@@ -108,6 +115,31 @@ def _session_bounds(d) -> tuple[datetime, datetime]:
     o, c = config.MARKET_OPEN_MIN, config.session_close_min(d)
     day = datetime(d.year, d.month, d.day, tzinfo=ET)
     return (day + timedelta(minutes=o), day + timedelta(minutes=c))
+
+
+def _next_session_at(now_et: datetime, hour: int, minute: int) -> tuple[datetime, bool]:
+    """The next occurrence of a CLOCK TIME that falls inside a live session.
+
+    Returns (target, rolled). `rolled` is True when the answer is not today,
+    so the label can say so — a trader reading "15:30 ET" on a holiday needs
+    to know it means Monday, not that the market is open at 15:30 today.
+
+    A clock time on a day with no tape is not a time. Asked at 12:27 on a
+    holiday, "close" used to resolve to 16:00 the same day: zero trading
+    minutes ahead, a sigma of nothing, and a record stored with no bands. The
+    same hole existed after the bell on an ordinary day, where 16:00 was
+    already in the past and was never rolled at all."""
+    from datetime import timedelta
+    d = now_et.date()
+    cand = datetime(d.year, d.month, d.day, hour, minute, tzinfo=ET)
+    if not config.is_trading_day(d) or cand <= now_et:
+        # walk forward to the next session, keeping the clock time
+        d = d + timedelta(days=1)
+        while not config.is_trading_day(d):
+            d = d + timedelta(days=1)
+        cand = datetime(d.year, d.month, d.day, hour, minute, tzinfo=ET)
+        return cand, True
+    return cand, False
 
 
 def _next_session_start(now_et: datetime) -> datetime:

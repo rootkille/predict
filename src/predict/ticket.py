@@ -59,11 +59,31 @@ COMMISSION_RT_X100 = 130.0
 
 # ------------------------------------------------------------------ inputs
 
+def session_of(now: datetime):
+    """The session this ticket is about.
+
+    Not "today". On a holiday, or after the bell, the day being traded is the
+    next one that has a tape — and that is exactly the session a day-horizon
+    analysis run now will aim at. Matching the record against the literal
+    calendar date made the ticket look for a Monday prediction on a Monday
+    morning and find nothing, because the record it had was right and the
+    question was wrong."""
+    d = now.date()
+    if config.is_trading_day(d):
+        cm = config.session_close_min(d)
+        if now.hour * 60 + now.minute < cm:
+            return d                      # before the bell: today is the day
+    d = d + timedelta(days=1)
+    while not config.is_trading_day(d):
+        d = d + timedelta(days=1)
+    return d
+
+
 def _day_record(symbol: str, now: datetime) -> dict | None:
     """The stored prediction whose horizon IS the day — the one that answers
-    "where does today close", as opposed to the 30-minute slot calls."""
+    "where does this session close", as opposed to the 30-minute slot calls."""
     from . import scoring
-    target_day = now.date()
+    target_day = session_of(now)
     best = None
     try:
         for f in sorted(config.DATA_DIR.glob("*.json"), reverse=True):
@@ -209,6 +229,20 @@ def direction(symbol: str, rec: dict | None, consensus: dict,
 
 # ------------------------------------------------------------------ step 2
 
+def _hhmm_et(iso) -> str | None:
+    """'2026-12-23T18:00:00+00:00' → '13:00 ET'. None on anything unparseable
+    — a quote with no readable timestamp should say so, not print a blank."""
+    if not iso:
+        return None
+    try:
+        d = datetime.fromisoformat(str(iso))
+    except Exception:
+        return None
+    if d.tzinfo is not None:
+        d = d.astimezone(ET)
+    return d.strftime("%H:%M ET")
+
+
 def _nearest_row(chain: dict | None, spot: float | None, side: str) -> dict | None:
     """The strike closest to spot on this side.
 
@@ -285,6 +319,9 @@ def bid(side: str, chain: dict | None, spot: float | None,
         "spread_pct": spread_pct,
         "volume": row.get("volume"),
         "quoted_at": chain.get("fetched_at"),
+        # the same instant as New York wall clock, because "18:00Z" next to a
+        # "quoted" label reads as a stale price when it is six minutes old
+        "quoted_hhmm": _hhmm_et(chain.get("fetched_at")),
         "source": chain.get("source"),
         "gain_x100": gain_x100,
         # the honest cost of being wrong about the fill: you paid the ask, the
@@ -420,11 +457,13 @@ def build(symbol: str, now: datetime | None = None,
     t: dict = {"symbol": symbol, "generated_at": now.isoformat(timespec="seconds"),
                "tradable": False, "reasons": []}
 
+    sess = session_of(now)
+    t["session_date"] = sess.isoformat()
     if not config.is_trading_day(now.date()):
         t["market"] = "closed"
         t["reasons"].append(
-            f"{now:%A %d %b} is not a trading day — the next session is the "
-            f"ticket's subject, not today")
+            f"{now:%A %d %b} is not a trading day — this ticket is for the "
+            f"{sess:%A %d %b} session, which has not opened")
     elif now.hour * 60 + now.minute >= config.session_close_min(now.date()):
         # past the bell there is no day trade left to make; saying "out by
         # 16:00" at 16:30 would be a number with no action behind it

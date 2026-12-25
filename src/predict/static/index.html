@@ -58,7 +58,6 @@
   .updated-ago { font-size: 11px; color: var(--faint); white-space: nowrap; }
   .health { font-size: 11.5px; color: var(--muted); display: flex; align-items: center; gap: 6px;
     white-space: nowrap; flex-shrink: 0; }
-  @media (max-width: 900px) { .health .htxt { display: none; } }
   @media (max-width: 680px) { .updated-ago { display: none; } .ticker .chg { display: none; } }
   .health .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--faint); }
   .health.ok .dot { background: var(--green); }
@@ -190,7 +189,7 @@
   .decision td { padding: 4.5px 6px; font-size: 12.5px; vertical-align: top; border-bottom: 1px solid var(--border-soft); }
   .decision tr:last-child td { border-bottom: none; }
   .decision td.k { color: var(--faint); width: 110px; white-space: nowrap; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; padding-top: 6px; }
-  .decision .hint { color: var(--faint); }
+  .decision .hint { color: var(--muted); }
   .sboard { padding: 13px 16px; }
   .sboard .hd { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
   .sboard .hd .t { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--faint); }
@@ -208,7 +207,7 @@
   .sboard .st { display: inline-block; width: 14px; text-align: center; }
   .sboard .move { font-weight: 700; font-variant-numeric: tabular-nums; white-space: nowrap; }
   .sboard .move.up { color: var(--green); } .sboard .move.down { color: var(--red); } .sboard .move.flat { color: var(--muted); }
-  .sboard .hint { color: var(--faint); font-size: 11.5px; }
+  .sboard .hint { color: var(--muted); font-size: 11.5px; }
   .sboard .sig { white-space: nowrap; }
   .up { color: var(--green); } .down { color: var(--red); }
 
@@ -314,7 +313,7 @@
   details#text-details summary::before { content: '▸ '; color: var(--faint); }
   details#text-details[open] summary::before { content: '▾ '; }
   details#text-details .report { padding: 4px 16px 16px; }
-  .disclaimer { font-size: 11px; color: var(--faint); margin-top: 26px; text-align: center; }
+  .disclaimer { font-size: 11.5px; color: var(--muted); margin-top: 26px; text-align: center; }
   .score-now { background: none; border: 1px solid var(--border); color: var(--muted);
     font-size: 11.5px; padding: 4px 10px; border-radius: 6px; cursor: pointer; }
   .score-now:hover { border-color: var(--accent); color: var(--accent); }
@@ -340,7 +339,10 @@
     flex: 1; min-width: 150px; max-width: 330px; }
   .set-row input:focus { border-color: var(--accent); }
   .set-row input[type=checkbox] { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
-  .hint { font-size: 11px; color: var(--faint); }
+  /* A hint is a caveat, and a caveat the trader cannot read is not a
+     caveat. --faint is 2.9:1 on --panel, below WCAG AA; these run at
+     --muted (5.2:1). --faint stays for decoration and table labels. */
+  .hint { font-size: 11.5px; color: var(--muted); }
   .set-btn { background: var(--panel2); border: 1px solid var(--border); color: var(--muted);
     font-size: 12px; padding: 6px 12px; border-radius: 7px; cursor: pointer; white-space: nowrap; }
   .set-btn:hover { border-color: var(--accent); color: var(--accent); }
@@ -361,6 +363,55 @@
     border-radius: 8px; padding: 8px 12px; }
   .sys-item .l { font-size: 10px; text-transform: uppercase; letter-spacing: .07em; color: var(--faint); }
   .sys-item .v { font-size: 12.5px; font-weight: 600; word-break: break-all; margin-top: 1px; }
+
+  /* ---------- the day ticket ----------
+     The one thing the page exists to answer: which side today, what to bid,
+     when to sell. It sits ABOVE everything and is sized above everything,
+     because a verdict rendered in 12.5px under a 34px price is a page that
+     has its priorities backwards. SKIP gets the same footprint in grey — a
+     "do nothing" that is invisible is a "do nothing" the trader re-litigates.
+     Contrast: every string here clears 4.5:1 on --panel. --faint (2.9:1) is
+     reserved for decoration, never for a number or a warning. */
+  .ticket { border: 1px solid var(--border); border-radius: var(--radius);
+    background: var(--panel); box-shadow: var(--shadow); overflow: hidden;
+    margin-bottom: 14px; }
+  .ticket-top { display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 14px 18px; border-bottom: 1px solid var(--border-soft); }
+  .ticket.call .ticket-top { background: linear-gradient(90deg, rgba(46,168,102,.14), transparent 60%); }
+  .ticket.put  .ticket-top { background: linear-gradient(90deg, rgba(229,83,75,.14), transparent 60%); }
+  .ticket.skip .ticket-top { background: var(--panel2); }
+  .ticket-side { font-size: 34px; font-weight: 800; letter-spacing: -.02em;
+    line-height: 1; display: flex; align-items: center; gap: 10px; }
+  .ticket.call .ticket-side { color: var(--green); }
+  .ticket.put  .ticket-side { color: var(--red); }
+  .ticket.skip .ticket-side { color: var(--muted); font-size: 26px; }
+  .ticket-side .glyph { font-size: 26px; }
+  .ticket-what { font-size: 15px; font-weight: 700; color: var(--text); }
+  .ticket-what .strike { color: var(--muted); font-weight: 600; }
+  .ticket-prob { margin-left: auto; text-align: right; }
+  .ticket-prob .p { font-size: 24px; font-weight: 800; line-height: 1.1; }
+  .ticket-prob .l { font-size: 11px; color: var(--muted); text-transform: uppercase;
+    letter-spacing: .07em; }
+  .ticket-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); }
+  .tstep { padding: 12px 18px; border-right: 1px solid var(--border-soft); }
+  .tstep:last-child { border-right: 0; }
+  .tstep .n { font-size: 10px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: .09em; color: var(--muted); margin-bottom: 5px; }
+  .tstep .n b { color: var(--accent); }
+  .tstep .v { font-size: 19px; font-weight: 700; line-height: 1.25; }
+  .tstep .v small { font-size: 12.5px; font-weight: 600; color: var(--muted); }
+  .tstep .d { font-size: 12.5px; color: var(--muted); margin-top: 3px; line-height: 1.4; }
+  .tstep .d.warn { color: var(--amber); }
+  .ticket-risk { padding: 10px 18px; border-top: 1px solid var(--border-soft);
+    background: var(--panel2); font-size: 12.5px; color: var(--muted);
+    display: flex; gap: 18px; flex-wrap: wrap; align-items: baseline; }
+  .ticket-risk b { color: var(--text); }
+  .ticket-risk .worst b { color: var(--red); }
+  .ticket-block { padding: 10px 18px; border-top: 1px solid var(--border-soft);
+    background: rgba(217,169,47,.08); font-size: 12.5px; color: var(--amber); }
+  .ticket-block ul { margin: 4px 0 0 16px; }
+  .ticket-block li { margin-bottom: 2px; }
+  .ticket-age { font-size: 11.5px; color: var(--muted); }
 </style>
 </head>
 <body>
@@ -388,7 +439,12 @@
       <input type="text" id="symbol" placeholder="Symbol" value="^XSP" autocomplete="off" spellcheck="false">
       <input type="text" id="horizon" placeholder="Horizon" value="close" autocomplete="off">
       <div class="presets" id="presets">
-        <button data-h="close" class="active">close</button>
+        <!-- "30m" is the horizon the intraday scheduler actually runs, and it
+             was missing from the buttons — so clicking Analyze produced a
+             different prediction than the one pushed to Telegram. It belongs
+             here, first-class, next to the day read it is a timing aid for. -->
+        <button data-h="close" class="active" title="the day ticket — direction, bid and exit for today">close · day</button>
+        <button data-h="30m" title="the 30-minute slot the intraday scheduler runs">30m · slot</button>
         <button data-h="15:30">15:30</button>
         <button data-h="tomorrow close">tmrw close</button>
         <button data-h="1w">1 week</button>
@@ -404,6 +460,39 @@
   </div>
 
   <div class="status" id="status" style="margin-bottom:12px"></div>
+
+  <!-- THE DAY TICKET — direction, the number to bid, when to sell.
+       Everything below this line is context for the decision, not the
+       decision. Rendered by renderTicket() from /api/ticket. -->
+  <div class="ticket" id="ticket" style="display:none">
+    <div class="ticket-top">
+      <div class="ticket-side" id="tk-side">—</div>
+      <div class="ticket-what" id="tk-what"></div>
+      <div class="ticket-prob">
+        <div class="p" id="tk-prob">—</div>
+        <div class="l" id="tk-prob-label">P(up) · day model</div>
+      </div>
+    </div>
+    <div class="ticket-steps">
+      <div class="tstep">
+        <div class="n"><b>1</b> · Direction</div>
+        <div class="v" id="tk-1v">—</div>
+        <div class="d" id="tk-1d"></div>
+      </div>
+      <div class="tstep">
+        <div class="n"><b>2</b> · What to bid</div>
+        <div class="v" id="tk-2v">—</div>
+        <div class="d" id="tk-2d"></div>
+      </div>
+      <div class="tstep">
+        <div class="n"><b>3</b> · When to sell</div>
+        <div class="v" id="tk-3v">—</div>
+        <div class="d" id="tk-3d"></div>
+      </div>
+    </div>
+    <div class="ticket-risk" id="tk-risk" style="display:none"></div>
+    <div class="ticket-block" id="tk-block" style="display:none"></div>
+  </div>
 
   <div class="grid">
     <!-- left column -->
@@ -598,6 +687,12 @@ async function pollLive() {
     scheduleLive();
   } catch (e) {
     $('t-ago').textContent = 'feed error';
+    // the dot claims the feed is live; an exception means we have no idea,
+    // and a pulsing green dot over a dead feed is worse than no dot
+    const ld = $('t-live');
+    ld.className = 'live-dot closed';
+    ld.title = 'quote feed unreachable — last good price may be stale';
+    $('t-live-label').textContent = 'NO FEED';
     scheduleLive();
   }
 }
@@ -649,10 +744,21 @@ function renderTracking(t, livePrice) {
   const now = new Date();
   $('track-title').textContent = 'Live tracking · ' + t.symbol + ' · ' + (t.horizon_label || '');
 
-  // price
-  const px = livePrice != null ? livePrice : t.spot_at_analysis;
-  $('tr-price').textContent = fmt(px);
-  if (!t.sub_set) { $('tr-sub').textContent = ''; }
+  // price. The live quote leads; the analysis-time spot is the FALLBACK, not
+  // the default. Re-rendering on the 30s tracking tick with no price argument
+  // used to snap the 34px figure back to whatever the model saw hours ago and
+  // then snap it forward again when the quote arrived — a flicker that reads
+  // as a bad feed.
+  if (livePrice != null) state.lastLivePrice = livePrice;
+  const px = livePrice != null ? livePrice : state.lastLivePrice;
+  $('tr-price').textContent = fmt(px != null ? px : t.spot_at_analysis);
+  // tr-sub belongs to pollLive (the feed-lag note). Clearing it here on every
+  // tick wiped that note seconds after it was written, because the field this
+  // used to test for never existed in the payload. Only a NEW record resets it.
+  if (state.trackingRecord !== (t.created_at || '')) {
+    state.trackingRecord = t.created_at || '';
+    $('tr-sub').textContent = '';
+  }
 
   // countdown + progress
   const score = t.score;
@@ -828,6 +934,7 @@ async function run() {
     renderCards(j);
     renderData(j);
     await pollTracking();
+    loadTicket();          // a fresh analysis re-prices the day ticket
     loadHistory(); loadCalib(); loadHeal();
   } catch (e) {
     $('status').innerHTML = '<span class="err">Error: ' + e.message + '</span>';
@@ -841,7 +948,7 @@ async function run() {
 function setSymbol(sym) {
   state.symbol = sym;
   clearTimeout(state.liveTimer);
-  pollLive(); pollTracking(); loadSession();
+  pollLive(); pollTracking(); loadSession(); loadTicket();
 }
 
 /* ================= trust badges ================= */
@@ -934,7 +1041,13 @@ function renderData(j) {
     $('text-details').open = false;  // text stays on demand
   }
 }
-function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'); }
+// Escapes for BOTH text and attribute contexts. The quote matters: this feeds
+// title="..." and value="..." built by string concatenation, and the strings
+// going in come from an LLM — an unescaped " would close the attribute and let
+// the rest of the sentence become markup. &quot; renders as " in text too, so
+// escaping it everywhere is free.
+function esc(s) { return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;')
+  .replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
 /* ================= prediction cards — decision table =================
    Mirrors the 🎯 Telegram message one-for-one: direction, point, 1σ
@@ -1096,6 +1209,118 @@ function renderCards(j) {
    The trading day as a slot map: per-slot priced corridors (U-shaped sigma
    ladder), session levels, the 30-min verdicts dropped into their slot, and
    the intraday ✓/✗ scoreboard. Mirrors the 📋 board line in Telegram. */
+/* ================= the day ticket =================
+   Direction → bid → exit, above everything else on the page. Fetched from
+   /api/ticket, which never invents a number: a missing chain or a missing
+   day record comes back as an explicit "cannot trade this" with the reason,
+   so this renderer only has to display what it is given. */
+function usd(x100) {
+  return x100 == null ? null : '$' + (x100 / 100).toFixed(2);
+}
+
+async function loadTicket() {
+  try {
+    const res = await fetch('/api/ticket?symbol=' + encodeURIComponent(state.symbol));
+    if (!res.ok) return;
+    renderTicket(await res.json());
+  } catch (e) { /* the ticket is an addition; the page still works without it */ }
+}
+
+function renderTicket(t) {
+  const box = $('ticket');
+  if (!t || !t.direction) { box.style.display = 'none'; return; }
+  box.style.display = 'block';
+
+  const d = t.direction || {}, b = t.bid || {}, x = t.exit || {};
+  const side = d.side;
+  box.className = 'ticket ' + (side === 'CALL' ? 'call' : side === 'PUT' ? 'put' : 'skip');
+
+  // --- the headline: which side, and what to buy
+  const glyph = side === 'CALL' ? '▲' : side === 'PUT' ? '▼' : '⏸';
+  $('tk-side').innerHTML = '<span class="glyph">' + glyph + '</span>' +
+    (side ? esc(side) : 'NO DIRECTION');
+  const what = [];
+  if (b.action === 'quote')
+    what.push(esc(b.expiry || '?') + ' <span class="strike">' + esc(b.strike) +
+      (side ? side[0] : '') + '</span>');
+  if (t.spot != null) what.push('<span class="strike">spot ' + fmt(t.spot) + '</span>');
+  $('tk-what').innerHTML = what.join(' · ');
+  $('tk-prob').textContent = d.prob_up == null ? '—' : (d.prob_up * 100).toFixed(0) + '%';
+  $('tk-prob-label').textContent = 'P(up) · ' + (d.source || 'no day model');
+
+  // --- step 1: why this side
+  const sl = d.slots || {};
+  $('tk-1v').innerHTML = side ? esc(side) + ' <small>for the day</small>'
+                              : '<small>no edge today</small>';
+  const why = [];
+  if (sl.done) why.push(sl.done + ' slot' + (sl.done === 1 ? '' : 's') + ' closed: ' +
+    (sl.up || 0) + '↑ / ' + (sl.down || 0) + '↓');
+  if (d.expected_move_pct != null) why.push('1σ ' + d.expected_move_pct.toFixed(2) + '%');
+  if (d.vix1d != null) why.push('VIX1D ' + d.vix1d.toFixed(0) + '%');
+  $('tk-1d').textContent = why.join(' · ');
+  $('tk-1d').className = 'd' + ((d.reasons || []).length ? ' warn' : '');
+
+  // --- step 2: the number to bid
+  if (b.action === 'quote') {
+    $('tk-2v').innerHTML = usd(b.limit_x100) + ' <small>/ contract</small>';
+    $('tk-2d').innerHTML = 'limit at the mid — never above <b>' + usd(b.never_above_x100) +
+      '</b> · ' + (b.spread_pct == null ? '' : b.spread_pct + '% spread') +
+      ' · chain ' + esc(b.quoted_hhmm || 'just now');
+    $('tk-2d').className = 'd';
+  } else {
+    $('tk-2v').innerHTML = '<small>no quote</small>';
+    $('tk-2d').textContent = (b.reasons || [''])[0];
+    $('tk-2d').className = 'd warn';
+  }
+
+  // --- step 3: when to sell
+  if (x.action === 'plan' && x.limit_x100 != null) {
+    $('tk-3v').innerHTML = usd(x.tp_value_x100) + ' <small>take profit</small><br>' +
+      '<span style="color:var(--red)">' + usd(x.cut_value_x100) + '</span> ' +
+      '<small>cut</small>';
+    $('tk-3d').innerHTML = 'sell at spot ≥ <b>' + fmt(x.take_profit) + '</b> · cut at ≤ <b>' +
+      fmt(x.cut) + '</b> · <b>out by ' + esc(x.out_by) + '</b>';
+    $('tk-3d').className = 'd';
+  } else if (x.action === 'plan') {
+    $('tk-3v').innerHTML = '<small>index points only</small>';
+    $('tk-3d').textContent = 'spot ' + fmt(x.take_profit) + ' / cut ' + fmt(x.cut) +
+      ' · out by ' + x.out_by;
+    $('tk-3d').className = 'd warn';
+  } else {
+    $('tk-3v').innerHTML = '<small>no plan</small>';
+    $('tk-3d').textContent = (x.reasons || [''])[0];
+    $('tk-3d').className = 'd warn';
+  }
+
+  // --- the risk line. Always shown when there is a price: a ticket that
+  // does not state its worst case is not a ticket.
+  const risk = $('tk-risk');
+  if (x.limit_x100 != null) {
+    risk.style.display = 'flex';
+    risk.innerHTML =
+      '<span>win <b>' + usd(x.profit_x100) + '</b></span>' +
+      '<span>lose <b>' + usd(x.loss_x100) + '</b></span>' +
+      '<span>reward:risk <b>' + (x.reward_risk == null ? '—' : x.reward_risk + ':1') + '</b></span>' +
+      '<span class="worst">worst case <b>−' + usd(x.max_loss_x100) + '</b> per contract</span>' +
+      '<span>breakeven <b>' + (x.breakeven_move == null ? '—' : x.breakeven_move + ' pts') + '</b></span>' +
+      '<span style="margin-left:auto">friction ' + usd(x.friction_x100) +
+      ' (spread + commission) · <b>not risk free</b></span>';
+  } else {
+    risk.style.display = 'none';
+  }
+
+  // --- why it is not tradeable, in the trader's own terms
+  const blk = $('tk-block');
+  const reasons = (t.reasons || []).filter(r => r && !(d.reasons || []).includes(r));
+  if (!t.tradable && reasons.length) {
+    blk.style.display = 'block';
+    blk.innerHTML = '<b>Not tradeable</b><ul>' +
+      reasons.map(r => '<li>' + esc(r) + '</li>').join('') + '</ul>';
+  } else {
+    blk.style.display = 'none';
+  }
+}
+
 async function loadSession() {
   try {
     const res = await fetch('/api/session?symbol=' + encodeURIComponent(state.symbol));
@@ -1293,7 +1518,7 @@ async function loadHeal() {
     // --- global α auto-tuner (prob stabilizer) ---
     const t = (h && h.tuning) || {};
     const tunerHtml =
-      '<div style="margin-top:12px;border-top:1px solid var(--line);padding-top:8px">' +
+      '<div style="margin-top:12px;border-top:1px solid var(--border-soft);padding-top:8px">' +
       '<div style="font-size:11px;color:var(--faint);margin-bottom:4px">Prob-smoothing α — auto-tuned from paired Brier scores (raw vs stabilized)</div>' +
       gauge('α (trust in fresh read)', t.alpha_base ?? 0.35, 0.15, 0.9, 0.35,
             (t.n ?? 0) + ' paired · ' + (t.settled ? 'SETTLED' : 'tuning…')) +
@@ -1479,8 +1704,10 @@ function pickSymbol(sym) {
   $('symbol').value = sym;
   state.symbol = sym;
   state.heroFollow = true;    // fresh symbol — resume following the session
+  state.lastLivePrice = null; // the old symbol's print must not headline this one
   loadLatest();
   pollTracking();
+  loadTicket();
 }
 async function addWatchSymbol() {
   const inp = $('wl-add');
@@ -1506,8 +1733,10 @@ async function setWlChat(sym, current) {
   });
   loadWatchlist();
 }
+// Enter only. Bound to blur as well, clicking anywhere else on the page
+// committed whatever half-typed symbol was in the box to the watchlist —
+// which then starts generating predictions for it.
 $('wl-add').addEventListener('keydown', e => { if (e.key === 'Enter') addWatchSymbol(); });
-$('wl-add').addEventListener('blur', addWatchSymbol);
 
 /* ================= settings page ================= */
 function openSettings() { $('settings-overlay').classList.add('open'); loadSettings(); }
@@ -1612,7 +1841,12 @@ async function loadSettings() {
       '<span class="hint">above this = IV spike → SKIP buys · news bursts always SKIP</span></div>' +
     '<div class="set-row"><label>Cost %</label>' +
       '<input type="number" step="5" min="0" value="' + (op.cost_pct ?? 20) + '" style="max-width:90px" onchange="patchOpt(\'cost_pct\',this)">' +
-      '<span class="hint">round-trip friction (spread+theta+slippage) as % of premium</span></div>' +
+      '<span class="hint">round-trip friction (spread+theta+slippage) as % of premium — used by the 30-min verdict gate; the day ticket measures the spread off the live chain instead</span></div>' +
+    '<div class="set-row"><label>Commission / ct</label>' +
+      '<input type="number" step="5" min="0" value="' + (op.commission_rt_x100 ?? 130) + '" style="max-width:90px" onchange="patchOpt(\'commission_rt_x100\',this)">' +
+      '<span class="hint">your broker\'s ROUND-TRIP commission in cents per contract ($0.65 a leg = 130). ' +
+        'This is the one cost the ticket cannot look up, and at a $1.65 premium it is most of the money ' +
+        'at risk — set 0 if you pay none, or every ticket comes back "not tradeable"</span></div>' +
     '<div class="set-row"><label>Paper loop</label>' +
       '<span class="hint" style="flex:1">' +
         (ops.closed ? 'closed ' + ops.closed + ' · W/R ' + (ops.win_rate != null ? Math.round(ops.win_rate*100) + '%' : '—') +
@@ -1789,6 +2023,10 @@ loadLatest();
 loadWatchlist();
 pollTracking();
 loadSession();
+loadTicket();
+// the ticket re-prices as the chain moves; every 2 min in session, else 10
+let _tkTick = 0;
+setInterval(() => { _tkTick++; if (state.marketOpen || _tkTick % 5 === 0) loadTicket(); }, 120000);
 // session board refresh: every 2 min in session, every 10 min outside
 let _sessTick = 0;
 setInterval(() => { _sessTick++; if (state.marketOpen || _sessTick % 5 === 0) loadSession(); }, 120000);
