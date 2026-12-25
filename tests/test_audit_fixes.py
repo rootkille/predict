@@ -272,7 +272,11 @@ def test_direction_call_on_flat_tape_is_explained():
 def test_lean_counterfactual_endpoint_rules():
     """Grade-side counterfactual under the endpoint rule: TP crossed -> TP
     payoff, SL crossed -> -SL distance, between -> held to the time stop;
-    all net of the round-trip cost allowance."""
+    all net of the round-trip cost allowance.
+
+    Index points are scaled by the contract's delta, not taken at par: an ATM
+    contract earns about half of what the index does. With no chain on the
+    record the basis is the assumed 0.5, and the score says so."""
     import pandas as pd
     import unittest.mock as mock
     base = {"symbol": "T",
@@ -292,12 +296,57 @@ def test_lean_counterfactual_endpoint_rules():
                                                          index=idx)):
             return scoring.score_record(base)
 
-    assert grade(744.5)["lean_pnl_usd"] == 90    # TP: +1.50 pts − 50×1.2
-    assert grade(744.5)["lean_exit"] == "tp"
-    assert grade(741.9)["lean_pnl_usd"] == -120  # SL: −0.60 pts − 60
-    assert grade(741.9)["lean_exit"] == "sl"
-    assert grade(743.0)["lean_pnl_usd"] == -37   # held: +0.23 pts − 60
-    assert grade(743.0)["lean_exit"] == "target"
+    tp = grade(744.5)
+    assert tp["lean_exit"] == "tp"
+    assert tp["lean_delta"] == 0.5 and tp["lean_delta_basis"] == "atm_assumed"
+    # +1.50 index pts x 0.5 delta x 100 = $75, less $50 x 1.2 cost = $15
+    assert tp["lean_pnl_usd"] == 15
+    sl = grade(741.9)
+    assert sl["lean_exit"] == "sl"
+    assert sl["lean_pnl_usd"] == -90            # -0.60 x 0.5 x 100 - 60
+    held = grade(743.0)
+    assert held["lean_exit"] == "target"
+    assert held["lean_pnl_usd"] == -48          # +0.23 x 0.5 x 100 - 60
+
+
+def test_lean_counterfactual_uses_the_solved_chain_delta():
+    """A record with a chain is graded on that contract's own delta.
+
+    The point of solving it from the contract's mid rather than assuming 0.5:
+    an OTM fill earns a fraction of the ATM basis, and grading it at 0.5
+    overstates both the win and the loss."""
+    import pandas as pd
+    import unittest.mock as mock
+    from datetime import datetime, timedelta
+    from predict import options
+    # strike_delta solves for time-to-expiry against the real clock, so the
+    # slice has to be live — a 2020 expiry makes it return None and the test
+    # would silently grade the atm_assumed basis it claims to avoid
+    expiry = (datetime.now(options.ET) + timedelta(days=30)).strftime("%Y-%m-%d")
+    rec = {"symbol": "T",
+           "horizon": {"label": "x", "target_et": "2020-01-01T10:00:00-05:00"},
+           "snapshot_at_analysis": {"spot": 742.77},
+           "prediction": {"direction": "up", "prob_up": 0.65},
+           "chain_slice": {"expiry": expiry, "source": "test",
+                           "rows": [{"side": "call", "strike": 748.0,
+                                     "bid": 0.30, "ask": 0.34,
+                                     "iv": 20.0, "volume": 10}]},
+           "options_signal": {"side": "CALL", "premium_x100": 32.0,
+                              "cost_pct": 20.0, "strike": 748.0,
+                              "exit_target": 750.0, "exit_stop": 741.0}}
+    idx = pd.date_range("2020-01-01 10:00", periods=1, freq="min",
+                        tz="America/New_York")
+    with mock.patch.object(scoring.quality, "minute_bars",
+                           return_value=pd.DataFrame({"Close": [750.5]},
+                                                     index=idx)):
+        s = scoring.score_record(rec)
+    assert s["lean_delta_basis"] == "chain"
+    d = s["lean_delta"]
+    assert 0 < d < 0.5, d          # 5 points OTM on a 0DTE-ish slice
+    # the pnl must equal the delta-scaled index move, not the par one
+    assert s["lean_pnl_usd"] == round((750.0 - 742.77) * d * 100
+                                      - 32.0 * 1.2)
+    assert options.strike_delta(rec["chain_slice"], 742.77, "call", 748.0) == d
 
 
 def test_grade_message_shows_lean_counterfactual():

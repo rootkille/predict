@@ -123,14 +123,27 @@ def theta_per_hr(spot: float | None, sigma_pct: float | None,
 BUDGET_UNIT_MAX = 1.25
 
 
+IV_SOLVE_MAX = 5.0  # 500% annualized: beyond this the quote is not a price
+
+
 def _solve_iv(target: float, spot: float, strike: float, t_years: float,
-              r: float, side: str, lo: float = 0.005, hi: float = 5.0):
+              r: float, side: str, lo: float = 0.005, hi: float = IV_SOLVE_MAX):
     """Implied vol (decimal) whose BSM price equals target — bisection.
     The contract's OWN mid is the honest vol input: the chain's IV column has
     been observed disagreeing with the quotes (data.py honesty rules), and a
-    delta solved from the price you would actually pay cannot contradict it."""
-    if target <= 0 or t_years <= 0:
+    delta solved from the price you would actually pay cannot contradict it.
+
+    Returns None when the target is unreachable in [lo, hi] — a deep-OTM or
+    wide-spread quote the model cannot price. Bisection alone cannot tell
+    "no solution" from "solution at the top of the bracket": it walks lo up to
+    hi and hands back 5.0, which then reads as a 500%-vol contract with a
+    delta solved from it. A price above the bracket is a refusal, not a vol."""
+    if target <= 0 or t_years <= 0 or spot <= 0 or strike <= 0:
         return None
+    if bsm(spot, strike, t_years, hi, r, side) < target:
+        return None   # even 500% vol cannot reach this price
+    if bsm(spot, strike, t_years, lo, r, side) > target:
+        return None   # below the floor — a negative-probability quote
     for _ in range(60):
         v = (lo + hi) / 2.0
         if bsm(spot, strike, t_years, v, r, side) < target:
@@ -409,9 +422,20 @@ def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
     # premium before a crush is a negative-EV entry even when the direction
     # is right. Blocks NEW entries and flips inside the window; managing an
     # existing position (same-side hold, exits) continues regardless.
+    event_gap = None
     try:
         from . import events as events_mod
         ev = events_mod.blocking_event(rec.get("created_at"), hz.get("target_et"))
+        # No event found is NOT the same as no event possible. The calendar is
+        # a hand-maintained table; a horizon outside it is simply ungated, and
+        # saying nothing about that let a gate that never fired look like a
+        # gate that found nothing.
+        if not events_mod.is_covered(hz.get("target_et")):
+            span = events_mod.coverage()
+            event_gap = (f"macro-event calendar covers {span[0]} to {span[1]} "
+                         f"only — this horizon is outside it, so the IV-crush "
+                         f"gate did not run") if span else \
+                        "macro-event calendar is empty — IV-crush gate did not run"
     except Exception:
         ev = None
     if ev:
@@ -544,6 +568,7 @@ def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
         "time_stop_et": hz.get("target_et"),
         "hold_since": hold_since,           # set when same bet already open
         "event": ev,                        # scheduled event in the horizon, if any
+        "event_gap": event_gap,             # horizon outside the calendar's span
         "reasons": reasons,
         # --- trade-ticket layer (chain-aware; all None-safe without chain) ---
         "chain": chain,                     # real bid/ask at the chosen strike
@@ -684,6 +709,11 @@ def verdict_line(rec: dict) -> str:
                      if bg.get("cheapest_x100") else "")
             line += (f"\n💵 in-budget {bud}: none on {bg.get('side', '?')} side"
                      f" in slice{cheap} — ATM quote above is the entry")
+    # a gate that did not run is not a gate that passed. The macro-event
+    # calendar is a hand-maintained table with an end date; a horizon past it
+    # is ungated, and the verdict has to say so rather than look clear.
+    if sig.get("event_gap"):
+        line += f"\nℹ️ {sig['event_gap']}"
     # tenor honesty: the model premium prices 30 minutes; the chain contract
     # runs to its expiry. When the two disagree materially, say so BEFORE
     # entry instead of letting the trader discover it in the fill.
@@ -1020,8 +1050,13 @@ def stats() -> dict:
     try:
         state = _paper_load()
         pos = state.get("positions", [])
+        # .get, not [ ]: a position written before the pnl key existed, or by
+        # the backfill script, has ret_pct and no pnl. Indexing raised KeyError,
+        # the except below turned that into "paper state unreadable", and a
+        # perfectly good scoreboard reported itself broken.
         closed = [p for p in pos if p.get("status") == "closed"
-                  and p.get("ret_pct") is not None]
+                  and p.get("ret_pct") is not None
+                  and p.get("pnl") is not None]
         wins = [p for p in closed if p["pnl"] > 0]
         return {
             "open": sum(1 for p in pos if p.get("status") == "open"),

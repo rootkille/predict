@@ -228,6 +228,42 @@ def test_slot_moves_grades_direction_from_the_freshest_path(monkeypatch):
     assert m["actual_pts"] == pytest.approx(3.0)  # 741 last - 738 day open
 
 
+def test_slot_moves_survives_a_gap_in_the_tape(monkeypatch):
+    """An empty slot in the middle of the session must not end the grading.
+
+    A feed outage or a half-day can leave one slot with no bars while later
+    slots have them. `break` on the first empty slot dropped every slot after
+    the gap, so the board quietly stopped grading mid-session and the score
+    read as if the rest of the day had not happened."""
+    from predict import session
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    # 09:30-09:32 and 09:36-09:38 have bars; the 09:34-09:36 slot is empty
+    bars = _mb([738.0, 739.0, 740.0], start="2026-12-24 09:30")
+    bars = pd.concat([bars, _mb([742.0, 743.0], start="2026-12-24 09:36")])
+    monkeypatch.setattr(quality, "effective_bars", lambda sym: (bars, "test"))
+    now = datetime(2026, 12, 24, 10, 0, tzinfo=ZoneInfo(ET))
+    slots = [{"start": "09:30", "end": "09:34"},
+             {"start": "09:34", "end": "09:36"},
+             {"start": "09:36", "end": "09:40"}]
+    moves = session._slot_moves("^XSP", slots, now)
+    assert "09:30" in moves and moves["09:30"]["status"] == "done"
+    assert "09:34" not in moves            # the gap: no bars, no grade
+    assert "09:36" in moves                # ...and the slot AFTER it still grades
+    assert moves["09:36"]["actual_dir"] == "up"
+
+
+def test_slot_moves_stops_at_a_genuinely_future_slot(monkeypatch):
+    from predict import session
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    bars = _mb([738.0, 739.0], start="2026-12-24 09:30")
+    monkeypatch.setattr(quality, "effective_bars", lambda sym: (bars, "test"))
+    now = datetime(2026, 12, 24, 9, 35, tzinfo=ZoneInfo(ET))
+    moves = session._slot_moves("^XSP", [{"start": "10:00", "end": "10:30"}], now)
+    assert moves == {}                     # nothing after the close of data
+
+
 # ---------------------------------------------------------------- quote freshness
 # fetch_quote reads fast_info.last_price, which freezes at the PRIOR close for
 # symbols Yahoo doesn't stream intraday. The daily bar carries the fresher

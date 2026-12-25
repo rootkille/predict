@@ -604,3 +604,126 @@ def test_corrupt_ledger_is_quarantined_not_replaced(settings_file, paper_file):
     assert options._paper_load() == {"positions": []}
     assert list(paper_file.parent.glob("paper_positions.json.corrupt-*"))
     assert options.maybe_open(_rec(prob=0.65), "predictions/x.json") is not None
+
+
+# ---------------------------------------------------------------- IV solving
+# _solve_iv is a bisection over [0.5%, 500%]. Bisection cannot distinguish "no
+# solution" from "solution at the top of the bracket", so an unreachable target
+# used to come back as 5.0 — a 500%-vol contract whose delta was then solved
+# from a price the model cannot actually produce.
+
+def test_solve_iv_returns_none_when_the_price_is_unreachable():
+    """A call cannot be worth more than the index itself.
+
+    As vol goes to infinity a call's price approaches spot, so a target above
+    that is unreachable at ANY vol. Bisection walked lo up to hi and returned
+    5.0 — reporting a 500%-vol contract for a quote that is simply not a
+    price, and then solving a delta from it."""
+    assert options._solve_iv(800.0, 700.0, 700.0, 1 / 252, 0.04, "call") is None
+
+
+def test_solve_iv_bracket_actually_contains_the_test_prices():
+    """The positive control for the cap above: 284% vol on a 1-day ATM call is
+    inside the bracket and must still solve, not be refused."""
+    px = options.bsm(700.0, 700.0, 1 / 252, 2.84, 0.04, "call")
+    assert options._solve_iv(px, 700.0, 700.0, 1 / 252, 0.04, "call") \
+        == pytest.approx(2.84, abs=1e-3)
+
+
+def test_solve_iv_rejects_non_positive_targets():
+    assert options._solve_iv(0.0, 700.0, 700.0, 1 / 252, 0.04, "call") is None
+    assert options._solve_iv(-1.0, 700.0, 700.0, 1 / 252, 0.04, "call") is None
+
+
+def test_solve_iv_guards_degenerate_inputs():
+    for spot, strike, t in ((0.0, 700.0, 1 / 252), (700.0, 0.0, 1 / 252),
+                            (700.0, 700.0, 0.0), (700.0, 700.0, -1.0)):
+        assert options._solve_iv(5.0, spot, strike, t, 0.04, "call") is None
+
+
+def test_solve_iv_round_trips_a_real_quote():
+    """The positive control: a vol the bracket contains comes back as itself."""
+    iv = 0.25
+    px = options.bsm(700.0, 705.0, 1 / 252, iv, 0.04, "call")
+    assert options._solve_iv(px, 700.0, 705.0, 1 / 252, 0.04, "call") \
+        == pytest.approx(iv, abs=1e-4)
+
+
+def test_strike_delta_refuses_an_unpriceable_row():
+    """A wide or corrupt quote must yield no delta, not a 500%-vol delta."""
+    chain = {"expiry": (datetime.now(options.ET) + timedelta(days=1)).strftime("%Y-%m-%d"),
+             "rows": [{"side": "call", "strike": 700.0,
+                       "bid": 90.0, "ask": 110.0, "iv": None}]}
+    assert options.strike_delta(chain, 700.0, "call", 700.0) is None
+
+
+# ---------------------------------------------------------------- scoreboard
+
+def test_stats_survives_a_position_with_no_pnl(settings_file, paper_file):
+    """One position missing the pnl key must not erase the whole scoreboard.
+
+    Indexing p["pnl"] raised KeyError inside the try, and the except returned
+    "paper state unreadable" — a perfectly good scoreboard reporting itself
+    broken because one old row lacked a field."""
+    paper_file.write_text(json.dumps({"positions": [
+        {"symbol": "^XSP", "side": "CALL", "status": "closed",
+         "ret_pct": 12.5},                       # no pnl: written earlier
+        {"symbol": "^XSP", "side": "PUT", "status": "closed",
+         "ret_pct": -8.0, "pnl": -120.0},
+        {"symbol": "^XSP", "side": "CALL", "status": "open"},
+    ]}))
+    s = options.stats()
+    assert s["open"] == 1
+    assert s["closed"] == 1 and s["wins"] == 0
+    assert s["avg_ret_pct"] == -8.0
+    assert s["total_pnl"] == -120.0
+    assert "unreadable" not in s["note"]
+
+
+# ---------------------------------------------------------------- event calendar
+# The IV-crush gate reads a hand-maintained table. "No event found" and "no
+# event possible" both returned None, so a calendar that stopped at 2027-01-08
+# meant the gate never fired once — and nothing distinguished that from a
+# genuinely clear horizon.
+
+def test_event_gap_is_reported_when_the_horizon_is_outside_the_calendar(settings_file):
+    rec = _rec(target="2026-12-30T15:00:00-05:00")   # before the table starts
+    sig = options.evaluate(rec)
+    assert sig.get("event_gap")
+    assert "IV-crush gate did not run" in sig["event_gap"]
+    # and it is printed, not just stored
+    assert "IV-crush gate did not run" in options.verdict_line(rec)
+
+
+def test_no_event_gap_inside_the_calendar(settings_file):
+    from predict import events
+    span = events.coverage()
+    assert span and span[0] <= span[1]
+    mid = span[0] + "T10:00:00-05:00"
+    sig = options.evaluate(_rec(created=mid, target=mid))
+    assert not sig.get("event_gap")
+
+
+def test_is_covered_boundaries():
+    from predict import events
+    first, last = events.coverage()
+    assert events.is_covered(first + "T12:00:00-05:00")
+    assert events.is_covered(last + "T12:00:00-05:00")
+    assert not events.is_covered("2020-01-01T12:00:00-05:00")
+    assert not events.is_covered("2099-01-01T12:00:00-05:00")
+    assert not events.is_covered(None)
+    assert not events.is_covered("not a date")
+
+
+def test_blocking_event_still_fires_inside_the_calendar():
+    """The positive control: the gap disclosure must not have switched the
+    gate off for the dates it does cover."""
+    from predict import events
+    nfp = next(e for e in events.EVENTS if e[2].endswith("(NFP)"))
+    y, m, d = (int(x) for x in nfp[0].split("-"))
+    hit = events.blocking_event(f"{nfp[0]}T08:15:00-05:00",
+                                f"{nfp[0]}T15:00:00-05:00")
+    assert hit and hit["name"] == nfp[2]
+    # a horizon weeks away that merely CONTAINS the event is not an entry trap
+    assert events.blocking_event(f"{y - 1}-01-01T09:00:00-05:00",
+                                 f"{y + 1}-01-01T09:00:00-05:00") is None

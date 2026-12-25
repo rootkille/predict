@@ -125,6 +125,27 @@ def actual_price_at(symbol: str, target: datetime) -> tuple[float | None, str]:
     return None, "unavailable"
 
 
+def _lean_delta(rec: dict, sig: dict) -> tuple[float, str]:
+    """(delta, basis) for the counterfactual lean P&L.
+
+    The chain-solved delta of the actual quoted strike when one exists; the
+    ATM 0.5 otherwise. The basis travels with the number because the two are
+    not interchangeable: an OTM contract solved from its own mid can be a
+    quarter of an ATM's, and a grader that silently assumes 0.5 on a 0.25-delta
+    fill overstates the loss as well as the gain."""
+    from . import options
+    try:
+        d = options.strike_delta(rec.get("chain_slice"),
+                                 (rec.get("snapshot_at_analysis") or {}).get("spot"),
+                                 str(sig.get("side") or "call").lower(),
+                                 sig.get("strike"))
+        if d:
+            return float(d), "chain"
+    except Exception:
+        pass
+    return options.ATM_DELTA, "atm_assumed"
+
+
 # ---------------------------------------------------------------- scoring
 
 def score_record(rec: dict) -> dict | None:
@@ -199,10 +220,19 @@ def score_record(rec: dict) -> dict | None:
             pts, exit_tag = abs(tp - spot), "tp"
         elif sl is not None and (actual - sl) * sign <= 0:
             pts, exit_tag = -abs(spot - sl), "sl"
+        # Index points are NOT dollars-per-contract. `pts * 100` assumes delta
+        # 1.0 — as if every point of index move moved the contract a point. An
+        # ATM contract moves about half that (delta ~0.5) and an OTM one less
+        # still, so the old line printed a P&L roughly double the real one on
+        # the trade it was grading. Use the contract's own solved delta when a
+        # chain is available, the ATM 0.5 otherwise, and say which.
+        delta, basis = _lean_delta(rec, sig)
         score["lean_side"] = sig.get("side")
         score["lean_exit"] = exit_tag
+        score["lean_delta"] = delta
+        score["lean_delta_basis"] = basis
         score["lean_pnl_usd"] = round(
-            pts * 100 - prem * (1 + sig.get("cost_pct", 20.0) / 100.0))
+            pts * delta * 100 - prem * (1 + sig.get("cost_pct", 20.0) / 100.0))
 
     direction = pred.get("direction")
     if direction and spot:

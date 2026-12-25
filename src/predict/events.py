@@ -83,6 +83,32 @@ def _aware(dt):
     return dt if dt.tzinfo else dt.replace(tzinfo=ET)
 
 
+def coverage() -> tuple[str, str] | None:
+    """(first, last) date the table actually covers, or None if empty.
+
+    The gate can only fire on a date it knows about, so a horizon outside this
+    span is UNGUARDED rather than clear. That distinction has to be visible:
+    the table was written for 2027 and the app runs in 2026, which meant the
+    IV-crush gate never fired once and nothing said so."""
+    if not EVENTS:
+        return None
+    dates = sorted(e[0] for e in EVENTS)
+    return dates[0], dates[-1]
+
+
+def is_covered(when) -> bool:
+    """False when `when` falls outside the table's span — including before it
+    starts, which is the case that was silent."""
+    span = coverage()
+    if span is None:
+        return False
+    w = _aware(when)
+    if w is None:
+        return False
+    d = w.astimezone(ET).date().isoformat()
+    return span[0] <= d <= span[1]
+
+
 def blocking_event(created, target):
     """The scheduled event whose IV window traps THIS trade, or None.
 

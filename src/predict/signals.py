@@ -38,6 +38,12 @@ FUTURES_MAP = {
 }
 
 DRIFT_CAP_PCT = 0.6  # never trust seasonality beyond +/-0.6% over a horizon
+# Lead-lag cap. The futures anchor exists to correct a STALE cash print by a
+# few basis points; it is not a second price feed. Uncapped, one bad or badly
+# timestamped futures bar re-prices spot by whatever that bar says — and every
+# downstream number (sigma, strike choice, the cost gate, the ticket's bid) is
+# computed from it. A cap turns a corrupt input into a slightly-wrong input.
+FUTURES_ADJ_MAX_PCT = 1.0
 RV_WEIGHT = 0.6      # blend weight on realized vol vs the VIX/IV anchor
 RV_HALFLIFE_DAYS = 2.0  # EWMA decay: a vol spike fades instead of poisoning
                         # the whole 5-day window (RiskMetrics-style, faster)
@@ -72,7 +78,20 @@ def futures_adjusted_spot(symbol: str, stale_price: float | None) -> tuple[float
         nowp = float(hf.Close.iloc[-1])
         if base <= 0:
             return stale_price, None
-        move = nowp / base - 1.0
+        raw = nowp / base - 1.0
+        capped = max(-FUTURES_ADJ_MAX_PCT / 100.0,
+                     min(FUTURES_ADJ_MAX_PCT / 100.0, raw))
+        if abs(capped - raw) > 1e-12:
+            # say so rather than silently reporting a truncated adjustment
+            return stale_price, (f"{fut} {raw*100:+.2f}% since "
+                                 f"{t.strftime('%H:%M')} ET — beyond the "
+                                 f"+/-{FUTURES_ADJ_MAX_PCT}% lead-lag cap, "
+                                 f"anchor refused")
+        move = capped
+        if move == 0.0:
+            # the feeds agree: there is no staleness to correct, and a note
+            # claiming "spot adjusted 742.30 -> 742.30" is noise in the report
+            return stale_price, None
         implied = stale_price * (1.0 + move)
         note = (f"{fut} {move*100:+.3f}% since {t.strftime('%H:%M')} ET "
                 f"-> spot adjusted {stale_price:.2f} -> {implied:.2f}")
@@ -121,13 +140,27 @@ def realized_vol_pct(symbol: str) -> float | None:
 # ---------------------------------------------------------------- 3. seasonality
 
 def hourly_drift_table(symbol: str):
-    """Mean % return per hour-of-session from ~1 year of 1h bars."""
+    """Mean % return per hour-of-session from ~1 year of 1h bars.
+
+    Returns are computed WITHIN each session. The obvious version — filter to
+    session hours, then pct_change the whole frame — measures the first bar of
+    every day against the LAST bar of the previous day, so the overnight gap
+    lands in the 09:00 bucket. Overnight gaps are a different phenomenon
+    (bigger, and driven by news rather than by time of day), and counting them
+    in the 09:00 mean both inflates that hour and double-counts the day's
+    return. Dropping each day's first bar costs one bar in ~250 and makes the
+    table mean what its name says."""
     try:
         h = _bars(symbol, period="1y", interval="1h")
         if h is None or len(h) < 100:
             return None
         h = h[h.index.weekday < 5]
         h = h[(h.index.hour >= 9) & (h.index.hour <= 15)]
+        if h.empty:
+            return None
+        # first bar of each calendar day -> no within-session predecessor
+        first_of_day = h.index.normalize() != h.index.normalize().shift(1)
+        h = h[~first_of_day]
         rets = h.Close.pct_change().dropna() * 100
         table = rets.groupby(rets.index.hour).mean()
         return table if len(table) >= 4 else None
@@ -137,7 +170,14 @@ def hourly_drift_table(symbol: str):
 
 def expected_drift(symbol: str, now: datetime, target: datetime, table=None) -> tuple[float | None, str | None]:
     """Expected seasonal drift (%) from now to target, summing hourly-profile
-    means over the intervening session hours. Capped at +/-DRIFT_CAP_PCT."""
+    means over the hours actually held. Capped at +/-DRIFT_CAP_PCT.
+
+    Each hour is weighted by the FRACTION of it inside [now, target], clamped
+    to the session. Summing whole hourly means over every hour the cursor
+    passes overcharged both ends: a trade taken at 10:20 paid for 10:00–10:20
+    it would never hold, and a horizon ending 11:10 paid for 11:10–12:00. The
+    09:00 bucket is also halved — the session opens at 09:30, so that profile
+    entry describes at most half an hour of tradable time."""
     if table is None:
         table = hourly_drift_table(symbol)
     if table is None or target <= now:
@@ -147,7 +187,14 @@ def expected_drift(symbol: str, now: datetime, target: datetime, table=None) -> 
     guard = 0
     while cur < target and guard < 500:
         if cur.weekday() < 5 and 9 <= cur.hour <= 15:
-            total += float(table.get(cur.hour, 0.0))
+            h0 = cur
+            h1 = cur + timedelta(hours=1)
+            # the session opens at 09:30, so the 09:00 profile bucket spans at
+            # most half an hour of tradable time even on a full-day horizon
+            lo = max(h0, now, h0.replace(hour=9, minute=30) if cur.hour == 9 else h0)
+            hi = min(h1, target)
+            frac = max((hi - lo).total_seconds(), 0.0) / 3600.0
+            total += float(table.get(cur.hour, 0.0)) * frac
         cur += timedelta(hours=1)
         guard += 1
     total = max(-DRIFT_CAP_PCT, min(DRIFT_CAP_PCT, total))

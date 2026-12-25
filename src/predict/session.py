@@ -613,7 +613,14 @@ def _slot_moves(symbol: str, slots: list[dict], now_et: datetime) -> dict:
         t1 = now_et.replace(hour=eh[0], minute=eh[1], second=0, microsecond=0)
         in_slot = closes[(h.index >= t0) & (h.index < t1)]
         if in_slot.empty:
-            break  # future slot — no bars yet
+            if t0 >= now_et:
+                break  # genuinely in the future — nothing after it either
+            # A gap, not the future: a feed outage or a half-day can leave one
+            # slot empty while later slots have bars. `break` here dropped
+            # every slot after the gap, so the board silently stopped grading
+            # mid-session. Skip this slot and keep the chain: the next slot
+            # bases on the last close we actually have.
+            continue
         last = float(in_slot.iloc[-1])
         if prev_close is not None:
             base = prev_close

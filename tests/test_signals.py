@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from predict import data, scoring, signals
+from predict import data, quality, scoring, signals
 
 
 ET = signals.ET
@@ -36,8 +36,101 @@ def test_expected_drift_skips_weekends():
     fri = datetime(2026, 12, 25, 15, 0, tzinfo=ET)   # Friday 15:00
     mon = datetime(2026, 12, 28, 10, 0, tzinfo=ET)   # Monday 10:00
     drift, _ = signals.expected_drift("FAKE", fri, mon, table=table)
-    # Fri hour 15 => 0.1; weekend skipped; Mon hours 9 => 0.1. Total 0.2
-    assert drift == pytest.approx(0.2)
+    # Fri 15:00-16:00 held in full => 0.1; Sat/Sun skipped; Mon 09:30-10:00
+    # held => half the 09:00 bucket => 0.05. Total 0.15.
+    assert drift == pytest.approx(0.15)
+
+
+def test_expected_drift_charges_only_the_hours_held():
+    """A horizon does not buy whole hourly buckets it only partly spans.
+
+    10:20 -> 11:10 holds 40 min of the 10:00 hour and 10 min of the 11:00
+    hour. Summing whole means over the hours the cursor walks past charges
+    0.2 for 50 minutes of exposure."""
+    table = {h: 0.3 for h in range(9, 16)}
+    now = datetime(2026, 12, 23, 10, 20, tzinfo=ET)
+    target = datetime(2026, 12, 23, 11, 10, tzinfo=ET)
+    drift, _ = signals.expected_drift("FAKE", now, target, table=table)
+    assert drift == pytest.approx(0.3 * (40 + 10) / 60.0)
+
+
+def test_expected_drift_never_charges_the_full_opening_hour():
+    """The session opens at 09:30, so the 09:00 profile bucket describes at
+    most half an hour — a pre-market horizon must not buy all of it."""
+    table = {h: 0.2 for h in range(9, 16)}
+    now = datetime(2026, 12, 23, 8, 0, tzinfo=ET)     # pre-market
+    target = datetime(2026, 12, 23, 10, 0, tzinfo=ET)
+    drift, _ = signals.expected_drift("FAKE", now, target, table=table)
+    # 08:00 and 09:00 hours: the 09 bucket is capped at 0.5 => 0.2*0.5 = 0.1
+    assert drift == pytest.approx(0.1)
+
+
+def test_expected_drift_zero_outside_session():
+    table = {h: 0.1 for h in range(9, 16)}
+    now = datetime(2026, 12, 23, 16, 30, tzinfo=ET)   # after the bell
+    target = datetime(2026, 12, 23, 17, 0, tzinfo=ET)
+    drift, _ = signals.expected_drift("FAKE", now, target, table=table)
+    assert drift == pytest.approx(0.0)
+
+
+def _stale_fresh():
+    """(cash bars, futures bars) with the cash feed 3 minutes behind.
+
+    The anchor measures the futures move between the last bar BOTH feeds share
+    and the newest futures bar, so with the two feeds ending together the move
+    is zero by construction and nothing is tested."""
+    import pandas as pd
+    et = "America/New_York"
+    cash_idx = pd.date_range("2026-12-23 10:00", periods=4, freq="min", tz=et)
+    fut_idx = pd.date_range("2026-12-23 10:00", periods=7, freq="min", tz=et)
+    cash = pd.DataFrame({"Close": [742.0, 742.1, 742.2, 742.3]}, index=cash_idx)
+    fut = pd.DataFrame({"Close": [6800.0, 6802.0, 6804.0, 6806.0,
+                                  6808.0, 6810.0, 6812.0]}, index=fut_idx)
+    return cash, fut
+
+
+def test_futures_anchor_refuses_an_impossible_move(monkeypatch):
+    """One bad futures bar must not re-price spot.
+
+    The anchor corrects a stale cash print by a few basis points. Uncapped, a
+    corrupt or badly timestamped futures bar moves spot by whatever it says,
+    and sigma, the strike choice, the cost gate and the ticket's bid are all
+    computed from that number."""
+    import pandas as pd
+    cash, fut = _stale_fresh()
+    fut["Close"] = [6800.0, 6802.0, 6804.0, 6806.0,
+                    6808.0, 6810.0, 7400.0]          # +8.7% in the last bar
+    monkeypatch.setattr(quality, "minute_bars", lambda s: cash)
+    monkeypatch.setattr(signals, "_bars", lambda s, **kw: fut)
+    adj, note = signals.futures_adjusted_spot("^XSP", 742.3)
+    assert adj == 742.3                       # spot untouched
+    assert note and "cap" in note             # and it says why
+    assert signals.FUTURES_ADJ_MAX_PCT == 1.0
+
+
+def test_futures_anchor_still_adjusts_a_plausible_move(monkeypatch):
+    import pandas as pd
+    cash, fut = _stale_fresh()
+    # the anchor measures from the last bar BOTH feeds share (10:03 = 6806),
+    # not from the oldest futures bar: 6806 -> 6812 = +0.088%
+    monkeypatch.setattr(quality, "minute_bars", lambda s: cash)
+    monkeypatch.setattr(signals, "_bars", lambda s, **kw: fut)
+    adj, note = signals.futures_adjusted_spot("^XSP", 742.3)
+    assert adj > 742.3
+    assert adj == pytest.approx(round(742.3 * 6812.0 / 6806.0, 2))
+    assert note and "cap" not in note
+
+
+def test_futures_anchor_is_a_noop_when_the_feeds_agree(monkeypatch):
+    """Equal freshness means no move to correct — not a fabricated one."""
+    import pandas as pd
+    cash, fut = _stale_fresh()
+    fut = fut.iloc[:len(cash)]
+    monkeypatch.setattr(quality, "minute_bars", lambda s: cash)
+    monkeypatch.setattr(signals, "_bars", lambda s, **kw: fut)
+    adj, note = signals.futures_adjusted_spot("^XSP", 742.3)
+    assert adj == 742.3
+    assert note is None
 
 
 def test_expected_drift_none_when_target_past():
