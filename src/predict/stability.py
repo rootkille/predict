@@ -64,7 +64,13 @@ def _previous_record(symbol: str, target_et: str | None = None) -> dict | None:
     is skipped without parsing."""
     try:
         from datetime import timedelta
-        now = datetime.now()
+        from zoneinfo import ZoneInfo
+        # ET, not the host's clock. Records are named with an ET stamp
+        # (scoring.record_path) and the session board and autorefresh both glob
+        # on datetime.now(ET); this glob was the odd one out. On a host not set
+        # to New York it looks for the wrong day's files and finds none, so
+        # the stability chain silently starts over instead of chaining.
+        now = datetime.now(ZoneInfo("America/New_York"))
         dates = (f"{now:%Y%m%d}", f"{now - timedelta(days=1):%Y%m%d}")
         best = None
         for f in sorted(config.DATA_DIR.glob(f"{symbol.upper()}_*.json"),

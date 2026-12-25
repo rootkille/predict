@@ -4,6 +4,9 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime
+from zoneinfo import ZoneInfo
+
+ET = ZoneInfo("America/New_York")
 
 from . import adaptive, config, data as data_mod, features as feat_mod, llm, quality, scoring, telegram, validate
 
@@ -462,7 +465,17 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
         "symbol": symbol.upper(),
         "horizon_input": horizon,
         "horizon": hz,
-        "created_at": datetime.now().isoformat(timespec="seconds"),
+        # Naive, but NEW YORK wall clock. Every consumer of created_at assumes
+        # that: app.py, session.py and scoring.py each do
+        # `created.replace(tzinfo=ET)` on the naive value. datetime.now() with
+        # no zone writes the HOST's wall clock, so on any machine not set to
+        # America/New_York the record's timestamp is wrong by the UTC offset,
+        # silently — horizon_minutes off by hours, the 30-min slot grid
+        # matching the wrong slot, the stability chain measuring a gap that
+        # never happened. The container sets TZ=America/New_York, which is the
+        # only reason this has never shown up.
+        "created_at": datetime.now(ET).replace(tzinfo=None).isoformat(
+            timespec="seconds"),
         "snapshot_at_analysis": {
             "spot": feats.get("spot"),
             "previous_close": feats.get("previous_close"),

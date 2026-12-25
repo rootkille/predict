@@ -334,3 +334,52 @@ def test_the_guard_is_off_outside_the_session(bridge_env, monkeypatch):
                             738.0, night - timedelta(hours=9)))
     monkeypatch.setattr(quality, "_bridge_ratio", lambda s, b: (1.0, "test"))
     assert quality.bridged_price("^XSP", target=night)[0] == pytest.approx(738.0)
+
+
+# ------------------------------------------------------------- one clock
+#
+# The application dates everything in New York: scoring.record_path names
+# records with an ET stamp, session.board and autorefresh glob on
+# datetime.now(ET), and created_at is stored naive but MEANT as ET wall clock
+# — app.py, session.py and scoring.py each `replace(tzinfo=ET)` the naive
+# value. The container sets TZ=America/New_York, which is the only reason a
+# bare datetime.now() anywhere in this code has never produced a wrong answer.
+# Run it on a laptop in another zone and the record's timestamp is off by the
+# UTC offset, silently: horizon_minutes wrong by hours, the 30-min slot grid
+# matching the wrong slot, the stability chain globbing for yesterday.
+
+# quarantine stamps and lock-file PIDs: nobody parses these for logic, they
+# exist so a human can tell when a file was moved aside. Everything else that
+# dates something has to be ET.
+_NAIVE_NOW_ALLOWED = {"atomicio.py"}
+
+
+def test_nothing_dates_a_record_with_the_host_clock():
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    offenders = []
+    pattern = re.compile(r"datetime\.now\(\s*\)")
+    for path in sorted((root / "src" / "predict").glob("*.py")) + \
+            sorted((root / "scripts").glob("*.py")):
+        if path.name in _NAIVE_NOW_ALLOWED:
+            continue
+        for n, line in enumerate(path.read_text().splitlines(), 1):
+            stripped = line.split("#", 1)[0]      # comments are not calls
+            if pattern.search(stripped):
+                offenders.append(f"{path.name}:{n}: {line.strip()}")
+    assert not offenders, (
+        "datetime.now() with no zone writes the HOST's wall clock, and this "
+        "application treats every timestamp as New York:\n  "
+        + "\n  ".join(offenders))
+
+
+def test_the_suite_runs_on_the_new_york_clock():
+    """conftest pins TZ so the suite exercises the clock the container uses.
+    If that ever stops working, every timezone test above is testing
+    something else and this says so."""
+    import time
+    assert time.strftime("%Z") in ("EST", "EDT"), (
+        f"the test session is running on {time.strftime('%Z')}, not New York — "
+        f"tests/conftest.py's TZ pin is not taking effect")

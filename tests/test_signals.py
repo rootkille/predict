@@ -300,3 +300,68 @@ def test_vol_blend_note_is_ewma(monkeypatch):
     w85 = (b["eighty_five"][1] - b["eighty_five"][0]) / 2
     w1 = (b["one_sigma"][1] - b["one_sigma"][0]) / 2
     assert w85 > w1
+
+
+# ------------------------------------------------------- the bars fetch cache
+
+def _fake_yf(monkeypatch, empty=False):
+    """A yf stand-in that counts history() calls."""
+    import pandas as pd
+
+    class T:
+        made = 0
+
+        def __init__(self, symbol):
+            pass
+
+        def history(self, period=None, interval=None):
+            T.made += 1
+            T.last = (period, interval)
+            if empty:
+                return pd.DataFrame()
+            idx = pd.date_range("2026-12-01", periods=5, freq="h",
+                                tz="America/New_York")
+            return pd.DataFrame({"Close": [1.0] * 5}, index=idx)
+
+    monkeypatch.setattr(signals, "yf", type("Y", (), {"Ticker": T}))
+    return T
+
+
+def test_historical_bars_are_cached_and_the_price_frame_is_not(monkeypatch):
+    """enrich() pulls a year of hourly bars and seven days of 1-min bars per
+    analysis, and the board re-pulls the 7-day frame every couple of minutes.
+    Neither is a price: five minutes off the newest bar is noise inside a
+    yearly mean or a seven-day window.
+
+    The 1-day frame is the futures anchor's whole input — it exists to correct
+    a stale cash print by a few basis points, so caching it would make the
+    correction as stale as the price it corrects. That one stays live."""
+    from predict.cache import TTLCache
+    monkeypatch.setattr(signals, "_bars_cache", TTLCache(signals._BARS_TTL_S))
+    T = _fake_yf(monkeypatch)
+
+    signals._bars("SPY", period="7d")
+    signals._bars("SPY", period="7d")
+    signals._bars("spy", period="7d")          # same key, different case
+    assert T.made == 1
+
+    signals._bars("SPY", period="1y", interval="1h")
+    assert T.made == 2                          # a different key is a fetch
+    signals._bars("SPY", period="1y", interval="1h")
+    assert T.made == 2
+
+    signals._bars("ES=F", period="1d")
+    signals._bars("ES=F", period="1d")
+    assert T.made == 4                          # never cached
+
+
+def test_an_empty_feed_is_remembered_not_re_fetched_every_call(monkeypatch):
+    """A year of hourly bars re-fetched on every board poll because Yahoo
+    returned nothing once is the hammering the cache exists to stop."""
+    from predict.cache import TTLCache
+    monkeypatch.setattr(signals, "_bars_cache", TTLCache(signals._BARS_TTL_S))
+    T = _fake_yf(monkeypatch, empty=True)
+
+    assert signals._bars("SPY", period="7d") is None
+    assert signals._bars("SPY", period="7d") is None
+    assert T.made == 1

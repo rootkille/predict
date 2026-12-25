@@ -26,6 +26,7 @@ from zoneinfo import ZoneInfo
 import yfinance as yf
 
 from . import quality
+from .cache import TTLCache, MISSING
 
 ET = ZoneInfo("America/New_York")
 
@@ -48,12 +49,41 @@ RV_WEIGHT = 0.6      # blend weight on realized vol vs the VIX/IV anchor
 RV_HALFLIFE_DAYS = 2.0  # EWMA decay: a vol spike fades instead of poisoning
                         # the whole 5-day window (RiskMetrics-style, faster)
 
+# Bounded and evicting, for the reason cache.py states: the key arrives from a
+# symbol that can arrive off the wire.
+_BARS_TTL_S = 300.0
+_bars_cache = TTLCache(_BARS_TTL_S)
+
 
 def _bars(symbol: str, period: str = "1d", interval: str = "1m"):
+    """Historical bars, cached when they are history and not when they are a
+    price.
+
+    enrich() pulls three frames per analysis: a YEAR of 1h bars for the
+    seasonal drift table, seven days of 1-min bars for realized vol, and
+    ES=F's day for the lead-lag anchor. session.board() re-pulls the 7-day
+    frame every couple of minutes. None of the first two changes on a minutes
+    scale — the drift table is a yearly mean and the RV window is seven days —
+    so five minutes off the newest bar is noise inside the estimate.
+
+    The 1-day 1-min frame is different: it is the anchor's entire input, and
+    the anchor exists to correct a stale cash print by a few basis points.
+    Caching it would make the correction stale by the same amount as the price
+    it is correcting, so period="1d" is deliberately left uncached."""
+    cacheable = period != "1d"
+    key = (symbol.upper(), period, interval)
+    if cacheable:
+        hit = _bars_cache.get(key)
+        if hit is not MISSING:
+            return hit
     h = yf.Ticker(symbol).history(period=period, interval=interval)
     if h is None or h.empty:
-        return None
-    h.index = h.index.tz_convert(ET)
+        h = None
+    # a miss is cached too, for the reason cache.py gives: a feed that came
+    # back empty is a fact worth remembering for five minutes, and re-fetching
+    # a year of hourly bars on every board poll is the hammering this stops
+    if cacheable:
+        _bars_cache.set(key, h)
     return h
 
 
