@@ -29,6 +29,33 @@ def detect_model() -> str:
     return MODEL_CACHE
 
 
+def probe_model(timeout: float = 8) -> str:
+    """Ask the server what it is serving, and fail if it will not answer.
+
+    detect_model() cannot do this job: with OMLX_MODEL set it returns the
+    configured name from cache without opening a socket, so it reports the
+    model that SHOULD be running whether or not anything is. This one always
+    hits the network and never writes the cache — a health check must not be
+    the thing that decides what the app believes about itself.
+    """
+    req = urllib.request.Request(
+        config.OMLX_BASE_URL.rstrip("/") + "/models",
+        headers={"Authorization": f"Bearer {config.OMLX_API_KEY}"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = json.loads(r.read())
+    models = [m["id"] for m in data.get("data", [])]
+    if not models:
+        raise RuntimeError("oMLX is up but serving no models")
+    wanted = config.OMLX_MODEL
+    if wanted and wanted not in models:
+        # Up, but not the model the prompts and the calibration assume. Worth
+        # saying out loud rather than silently analysing on a different brain.
+        raise RuntimeError(
+            f"oMLX is up but does not serve {wanted!r} (serving {models[0]!r})")
+    return models[0]
+
+
 def chat(system: str, user: str, temperature: float = 0.3, max_tokens: int = 8192,
          seed: int | None = None) -> str:
     model = detect_model()

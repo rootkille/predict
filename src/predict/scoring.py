@@ -8,7 +8,9 @@ own systematic errors over time.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime
+from pathlib import Path
 
 from zoneinfo import ZoneInfo
 
@@ -29,6 +31,61 @@ STATE_FILES = frozenset({
 
 def is_state_file(name: str) -> bool:
     return name in STATE_FILES
+
+
+# ---------------------------------------------------------------- records
+
+_SAFE_SYMBOL = re.compile(r"[^A-Z0-9.^=_\-]")
+
+
+def safe_symbol(symbol: str) -> str:
+    """A symbol reduced to characters that cannot escape the data directory.
+
+    The symbol reaches the filesystem twice — into the record's filename and
+    into the glob that lists them — and it arrives from a URL query parameter.
+    A symbol of '../settings' would write outside predictions/; a symbol of '*'
+    would make every record match every history query. Everything a real ticker
+    needs (^ . - = _ and alphanumerics) survives untouched."""
+    return _SAFE_SYMBOL.sub("", (symbol or "").strip().upper())
+
+
+def record_path(symbol: str, when: datetime | None = None) -> Path:
+    """Where a record for `symbol` runs now. Atomic writes, sanitized name."""
+    when = when or datetime.now(ET)
+    return config.DATA_DIR / f"{safe_symbol(symbol)}_{when:%Y%m%d_%H%M%S}.json"
+
+
+def iter_records(symbol: str | None = None):
+    """Stored prediction records, newest first, optionally for one symbol.
+
+    Two bugs this replaces, in the two places that had their own copy:
+
+    - The file list was sliced to limit*3 BEFORE the symbol filter ran. Filenames
+      sort by symbol first, so asking for history on the second symbol in
+      alphabetical order could return nothing at all while dozens of records sat
+      on disk — the slice had taken only the other symbol's files.
+    - Sorting by filename is only a sort by time WITHIN one symbol. Mixed
+      together it orders by ticker, so "the newest 20" was "the 20 newest of
+      whichever ticker sorts last".
+
+    Sorting by the record's own created_at costs one json.loads per file, which
+    is the price of the answer being about time rather than about names."""
+    pat = f"{safe_symbol(symbol)}_*.json" if symbol else "*.json"
+    out = []
+    for f in config.DATA_DIR.glob(pat):
+        if is_state_file(f.name):
+            continue
+        try:
+            r = json.loads(f.read_text())
+        except Exception:
+            continue
+        if not isinstance(r, dict) or "prediction" not in r:
+            continue
+        if symbol and r.get("symbol") != symbol.upper():
+            continue
+        out.append((str(r.get("created_at") or ""), f, r))
+    out.sort(key=lambda t: t[0], reverse=True)
+    return out
 
 
 # ---------------------------------------------------------------- actuals

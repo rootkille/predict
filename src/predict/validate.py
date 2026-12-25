@@ -18,7 +18,17 @@ PROB_CAPS = [
     (10**9, 0.95), # longer
 ]
 
-MIN_BAND_SIGMA = 1.35  # a true 85% band is ±1.44σ; below ~1.35σ it under-covers badly
+# A two-sided 85% band is ±1.44σ (7.5% in each tail). The old floor was 1.35,
+# which let a band through that covered about 82% while still being labelled
+# range_85 — and the grading that follows compares realised closes against it,
+# so a systematically narrow band reads as a well-calibrated model that keeps
+# missing. Live on 2026-12-25 the run widened a 1.3σ band; under 1.44 the same
+# band is still under-covered and the flag never fires.
+#
+# This is a FLOOR, not a correction: widening makes the band honest about how
+# little it says, it does not make the thesis better.
+Z_85 = 1.4395
+MIN_BAND_SIGMA = Z_85
 MAX_BAND_SIGMA = 3.0   # wider than 3σ means it stopped being a confidence band
 
 

@@ -380,6 +380,13 @@
     padding: 10px 14px; margin-bottom: 12px; font-size: 13px; }
   .authbar[hidden] { display: none; }
   .authbar span { color: var(--muted); }
+  /* Under the topbar: a system fault that will make every analysis fail.
+     Not --faint, not small — this is the one line on the page that explains
+     why nothing is working. */
+  .syswarn { border-top: 1px solid var(--red); background: rgba(229,83,75,.10);
+    color: var(--text); font-size: 12.5px; font-weight: 600;
+    padding: 6px 16px; }
+  .syswarn[hidden] { display: none; }
   .ticket { border: 1px solid var(--border); border-radius: var(--radius);
     background: var(--panel); box-shadow: var(--shadow); overflow: hidden;
     margin-bottom: 14px; }
@@ -437,6 +444,10 @@
     <button class="gear" onclick="openSettings()" title="Settings">⚙</button>
     <div class="health" id="health" title=""><span class="dot"></span></div>
   </div>
+  <!-- Shown only when /api/health is not ok. The dot alone is a colour with no
+       words: it says something is wrong and not what, and a red dot next to a
+       working page reads as a bug in the page. -->
+  <div class="syswarn" id="syswarn" hidden></div>
 </div>
 
 <div class="container">
@@ -1717,14 +1728,41 @@ function md(src) {
 }
 
 /* ================= health (status dot only — model info lives in Settings) ================= */
-fetch('/api/health').then(r => r.json()).then(j => {
-  const el = $('health');
-  if (j.status === 'ok') { el.className = 'health ok'; el.title = 'oMLX reachable'; }
-  else { el.className = 'health bad'; el.title = j.error || 'oMLX unreachable'; }
-}).catch(() => {
-  $('health').className = 'health bad';
-  $('health').title = 'server unreachable';
-});
+/* Polled, not once: the model server is a separate process that can die while
+ * this page is open, and an analysis started after that fails 45 seconds later
+ * with an error that points at the analysis, not at the cause. */
+function pollHealth() {
+  fetch('/api/health').then(r => r.json()).then(j => {
+    const el = $('health');
+    if (j.status === 'ok') {
+      el.className = 'health ok';
+      el.title = 'oMLX reachable — ' + (j.omlx_model || '');
+    } else {
+      el.className = 'health bad';
+      const bits = [j.error || 'oMLX unreachable'];
+      if (j.corrupted_files && j.corrupted_files.length)
+        bits.push(j.corrupted_files.length + ' quarantined file(s)');
+      el.title = bits.join(' · ');
+      const w = $('syswarn');
+      if (w) {
+        w.hidden = false;
+        w.textContent = '⚠ ' + bits.join(' · ') +
+          ' — analyses will fail until this clears';
+      }
+    }
+    else {
+      const w = $('syswarn');
+      if (w) w.hidden = true;
+    }
+  }).catch(() => {
+    $('health').className = 'health bad';
+    $('health').title = 'server unreachable';
+    const w = $('syswarn');
+    if (w) { w.hidden = false; w.textContent = '⚠ predict server unreachable'; }
+  });
+}
+pollHealth();
+setInterval(pollHealth, 60000);
 
 /* ================= boot: restore latest session ================= */
 async function loadLatest() {

@@ -424,7 +424,9 @@ def status_line(now_et: datetime, slots: list[dict]) -> str:
     and the board should say why."""
     if not slots:
         return ""
-    open_dt = now_et.replace(hour=9, minute=30, second=0, microsecond=0)
+    open_dt = now_et.replace(hour=config.MARKET_OPEN_MIN // 60,
+                             minute=config.MARKET_OPEN_MIN % 60,
+                             second=0, microsecond=0)
     close_hm = slots[-1]["end"]
     close_dt = now_et.replace(hour=int(close_hm[:2]), minute=int(close_hm[3:]),
                               second=0, microsecond=0)
@@ -439,7 +441,10 @@ def status_line(now_et: datetime, slots: list[dict]) -> str:
     if tick <= now_et:
         tick = tick + timedelta(minutes=30)
     if tick >= close_dt:
-        nxt_txt = f"last call {close_hm[:2]}:{(int(close_hm[3:]) - 30):02d} clamped to the bell"
+        # Was f"{h}:{int(m) - 30:02d}", which on a 13:00 half-day printed
+        # "last call 13:-30" — arithmetic on a clock face, not a time.
+        last_call = close_dt - timedelta(minutes=30)
+        nxt_txt = (f"last call {last_call:%H:%M} clamped to the bell")
     else:
         nxt_txt = f"next verdict {tick.strftime('%H:%M')} ET"
     return f"live · {nxt_txt}"

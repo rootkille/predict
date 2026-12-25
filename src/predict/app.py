@@ -126,19 +126,24 @@ def _live_loop() -> None:
     :00/:30 score pass pushes exactly once."""
     import time as _time
     from datetime import datetime as _dt
+    from . import config as config_mod
     from . import fills as fills_mod
-    print("[live] fill-poll + exit-watch thread started — 09:25–16:30 ET weekdays",
-          flush=True)
+    print("[live] fill-poll + exit-watch thread started — session window from "
+          "the trading calendar (holidays and half-days included)", flush=True)
     tick = 0
     while True:
         _time.sleep(15)
         try:
             now = _dt.now(fills_mod.ET)
-            if now.weekday() >= 5:
+            # Was a hardcoded 9:25–16:30 "weekdays" check. That slept through
+            # every holiday, and on a 13:00 half-day it stayed awake for three
+            # and a half hours after the bell while never settling the day.
+            win = config_mod.session_window_min(now.date())
+            if win is None:
                 continue
             minutes = now.hour * 60 + now.minute
-            if not (9 * 60 + 25 <= minutes <= 16 * 60 + 30):
-                continue  # session window: pre-open ready, post-close settle
+            if not (win[0] <= minutes <= win[1]):
+                continue  # pre-open ready … post-close settle
             fills_mod.poll_fills(now)
             tick += 1
             if tick % 8 == 0:          # ~2 min: exit-watch cadence
@@ -318,19 +323,8 @@ def api_analyze(req: AnalyzeRequest):
 @app.get("/api/history")
 def api_history(symbol: str | None = None, limit: int = 20):
     from . import scoring
-    files = sorted(config.DATA_DIR.glob("*.json"), reverse=True)[: limit * 3]
     out = []
-    for f in files:
-        if scoring.is_state_file(f.name):
-            continue
-        try:
-            r = json.loads(f.read_text())
-        except Exception:
-            continue
-        if not isinstance(r, dict) or "prediction" not in r:
-            continue
-        if symbol and r.get("symbol") != symbol.upper():
-            continue
+    for _created, f, r in scoring.iter_records(symbol):
         out.append({
             "file": f.name,
             "symbol": r.get("symbol"),
@@ -346,13 +340,43 @@ def api_history(symbol: str | None = None, limit: int = 20):
 
 
 @app.get("/api/health")
-def health():
-    from . import llm
+def health(probe: bool = True):
+    """Is the thing that does the thinking actually reachable, right now?
+
+    This used to call llm.detect_model(), which returns the CONFIGURED model
+    name from cache without opening a socket whenever OMLX_MODEL is set — so
+    the endpoint answered "ok" through a total oMLX outage, and the analysis
+    that followed failed 45 seconds later with a different error. A health
+    check that cannot fail is not a health check.
+
+    The probe is a real request with a short timeout. It is not cached: the
+    whole point is the current state, and it costs one GET to /models.
+    """
+    from . import atomicio, llm
+    out: dict = {"configured_model": llm.config.OMLX_MODEL or None,
+                 "base_url": llm.config.OMLX_BASE_URL}
+    if not probe:
+        out["status"] = "unknown"
+        out["probe"] = "skipped"
+        return out
     try:
-        model = llm.detect_model()
-        return {"status": "ok", "omlx_model": model}
+        model = llm.probe_model(timeout=8)
+        out.update(status="ok", omlx_model=model, probe="reachable")
     except Exception as e:
-        return JSONResponse({"status": "degraded", "error": str(e)}, status_code=503)
+        # 503 so a monitoring poll sees it; the body says WHY, because "the
+        # model is down" and "the model name is wrong" need different fixes.
+        out.update(status="degraded", probe="unreachable",
+                   error=f"{type(e).__name__}: {e}"[:300])
+        return JSONResponse(out, status_code=503)
+
+    # Quarantined files are data the app threw away because it could not read
+    # it. Nothing else in the UI showed this, so a corrupt settings.json or a
+    # truncated record left the app running quietly on defaults.
+    corrupted = atomicio.corruption_report()
+    if corrupted:
+        out["corrupted_files"] = corrupted[-10:]
+        out["status"] = "degraded" if out["status"] == "ok" else out["status"]
+    return out
 
 
 @app.get("/api/replay")
@@ -367,18 +391,11 @@ def api_replay(symbol: str | None = None, fingerprint: str | None = None,
     differently) instead of hiding it. Locate a record by snapshot
     fingerprint, or by the newest record for a symbol."""
     from . import replay as replay_mod, scoring
-    files = sorted(config.DATA_DIR.glob("*.json"), reverse=True)[: limit * 3]
-    for f in files:
-        if scoring.is_state_file(f.name):
-            continue
-        try:
-            r = json.loads(f.read_text())
-        except Exception:
-            continue
-        if not isinstance(r, dict) or "prediction" not in r:
-            continue
-        if symbol and r.get("symbol") != symbol.upper():
-            continue
+    # Same two bugs as /api/history had: the file list was sliced before the
+    # symbol filter, and "newest" meant "sorts last alphabetically".
+    for n, (_created, f, r) in enumerate(scoring.iter_records(symbol)):
+        if n >= limit:
+            break
         if fingerprint and r.get("snapshot_hash") != fingerprint:
             continue
         result = replay_mod.replay_verdict(r)
@@ -637,15 +654,17 @@ def _infer_market_state(now_et):
         st = session_mod.market_status(now_et).get("state")
         return {"open": "REGULAR", "pre": "PRE"}.get(st, "CLOSED")
     except Exception:
-        from datetime import time as dtime
-        if now_et.weekday() >= 5:
+        # Degraded path only — but a fallback that calls a market holiday a
+        # trading day is worse than no fallback, because it looks authoritative.
+        from . import config as config_mod
+        if not config_mod.is_trading_day(now_et.date()):
             return "CLOSED"
-        t = now_et.time()
-        if dtime(9, 30) <= t < dtime(16, 0):
+        m = now_et.hour * 60 + now_et.minute
+        if config_mod.MARKET_OPEN_MIN <= m < config_mod.session_close_min(now_et.date()):
             return "REGULAR"
-        if dtime(4, 0) <= t < dtime(9, 30):
+        if 4 * 60 <= m < config_mod.MARKET_OPEN_MIN:
             return "PRE"
-        if dtime(16, 0) <= t < dtime(20, 0):
+        if config_mod.session_close_min(now_et.date()) <= m < 20 * 60:
             return "POST"
         return "CLOSED"
 

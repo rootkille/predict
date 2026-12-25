@@ -107,6 +107,26 @@ def is_trading_day(d) -> bool:
     return d.weekday() < 5 and d.isoformat() not in MARKET_HOLIDAYS
 
 
+# How long either side of the tape the live loop stays awake. Pre-open so a
+# fill logged before the bell is still polled; post-close so settlement and the
+# exit watch can grade the day. Both were hardcoded 9:25–16:30 in three places,
+# none of which knew about half days — on a 13:00 bell the loop slept through
+# the only window in which the day's fills could be settled.
+PRE_OPEN_MARGIN_MIN = 5
+POST_CLOSE_MARGIN_MIN = 30
+
+
+def session_window_min(d):
+    """(start, end) minutes-from-midnight the live loop should be awake.
+
+    None when `d` is not a trading day at all, so a caller can `continue`
+    without reimplementing the holiday list."""
+    if not is_trading_day(d):
+        return None
+    cm = session_close_min(d)
+    return (MARKET_OPEN_MIN - PRE_OPEN_MARGIN_MIN, cm + POST_CLOSE_MARGIN_MIN)
+
+
 def calendar_is_stale(d) -> bool:
     """True once `d` is past the last year this calendar covers.
 

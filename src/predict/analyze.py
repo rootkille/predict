@@ -564,6 +564,14 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
 
 
 def _store(record: dict):
-    fname = config.DATA_DIR / f"{record['symbol']}_{datetime.now():%Y%m%d_%H%M%S}.json"
-    fname.write_text(json.dumps(record, indent=2))
+    """Write the record, atomically, under a sanitized name.
+
+    write_text() truncates and then fills: a crash or a full disk between the
+    two left a half-written JSON that every later reader had to skip, and the
+    analysis that had just taken 45 seconds and a model call was gone. The
+    symbol also arrives from a URL parameter and was going straight into a
+    path."""
+    from . import atomicio
+    fname = scoring.record_path(record.get("symbol") or "")
+    atomicio.write_json(fname, record)
     return fname
