@@ -37,10 +37,12 @@ import math
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from . import config
+from . import atomicio, config
 
 ET = ZoneInfo("America/New_York")
 PAPER_FILE = config.DATA_DIR / "paper_positions.json"
+
+_EMPTY_LEDGER = {"positions": []}
 
 # fallback risk-free rate if ^TNX is missing from the vol proxies
 RISK_FREE_FALLBACK = 0.043
@@ -289,6 +291,15 @@ def enabled() -> bool:
     return bool(_cfg().get("enabled", True))
 
 
+def _pos_key(pos: dict) -> tuple:
+    """Stable identity of a paper position: one prediction opens at most one.
+
+    Used both for the duplicate check at open and for matching a settlement
+    back to the position it was computed from, so it must survive a JSON
+    round-trip — object identity does not."""
+    return (pos.get("symbol"), pos.get("target_et"), pos.get("created_at"))
+
+
 def _open_position(symbol: str, now: datetime | None = None) -> dict | None:
     """Most recent OPEN paper position for symbol — the bet already on the
     table. Positions past their target are ignored (settled or settling; a
@@ -432,6 +443,9 @@ def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
                  "strike": row["strike"], "side": side.upper(),
                  "bid_x100": round(b100), "ask_x100": round(a100),
                  "mid_x100": round(mid100),
+                 # unrounded, per share — this is the cost BASIS, so it keeps
+                 # full precision instead of inheriting the display rounding
+                 "mid": round(mid100 / 100.0, 4),
                  "spread_pct": round((a100 - b100) / mid100 * 100.0, 1) if mid100 else None,
                  "iv": row.get("iv"), "volume": row.get("volume"),
                  "source": (rec.get("chain_slice") or {}).get("source")}
@@ -688,70 +702,125 @@ def verdict_line(rec: dict) -> str:
 # ---------------------------------------------------------------- paper loop
 
 def _paper_load() -> dict:
-    try:
-        p = json.loads(PAPER_FILE.read_text())
-        return p if isinstance(p, dict) else {"positions": []}
-    except Exception:
+    """Read the ledger. A torn or malformed file is QUARANTINED, never
+    silently replaced: the old loader returned {"positions": []} on any parse
+    error and the next save then wrote that empty ledger over the whole
+    history. The paper log is the evidence base that gates real money, so a
+    read failure has to be loud and recoverable, not invisible."""
+    p = atomicio.read_json_or_default(PAPER_FILE, _EMPTY_LEDGER)
+    if not isinstance(p, dict) or not isinstance(p.get("positions"), list):
+        atomicio.quarantine(PAPER_FILE, "expected {'positions': [...]}")
         return {"positions": []}
+    return p
 
 
 def _paper_save(state: dict) -> None:
-    try:
-        PAPER_FILE.write_text(json.dumps(state, indent=2))
-    except Exception:
-        pass
+    atomicio.write_json(PAPER_FILE, state)
+
+
+def _entry_basis(sig: dict) -> tuple[float, str, dict | None]:
+    """The per-share cost of the contract you would ACTUALLY buy, and where
+    that number came from.
+
+    The model premium prices a 30-minute tenor; no chain sells one. Settling a
+    position on the model premium graded a real $207/ct contract against a
+    $29 notional and reported a return that had nothing to do with the money
+    at risk — the metric the README says gates real money was measuring the
+    wrong thing. When the chain is present it is the basis; the model number
+    is kept alongside as `model_premium` for the tenor comparison.
+    """
+    ch = sig.get("chain")
+    if ch and (ch.get("mid") or ch.get("mid_x100")):
+        basis = ch.get("mid")
+        if basis is None:                     # older record without the field
+            basis = round(ch["mid_x100"] / 100.0, 4)
+        return (float(basis), "chain", ch)
+    prem = sig.get("premium") or 0.0
+    return (prem, "model", None)
 
 
 def maybe_open(rec: dict, file_path=None) -> dict | None:
     """Open a paper position for a non-SKIP verdict. Always re-evaluates with
     the symbol's current open position so the hold/flip guards apply at the
     moment of trading (not just at signal time). Idempotent per
-    (symbol, target, created_at). Never raises."""
+    (symbol, target, created_at). Never raises.
+
+    The duplicate check and the append happen inside ONE locked
+    read-modify-write: the app thread and the score_pass subprocess both open
+    positions, and checking outside the lock let them both pass the check and
+    append the same prediction twice — doubling every downstream P&L.
+    """
     try:
         sig = evaluate(rec, open_pos=_open_position(rec.get("symbol")))
         if (not sig or sig["action"] == "SKIP" or sig.get("hold_since")
-                or not sig.get("premium")):
+                or not (sig.get("premium") or (sig.get("chain") or {}).get("mid_x100"))):
             return None
-        state = _paper_load()
         key = (rec.get("symbol"), sig.get("target_et"), rec.get("created_at"))
-        for pos in state["positions"]:
-            if (pos.get("symbol"), pos.get("target_et"), pos.get("created_at")) == key:
-                return None  # already open/closed for this prediction
-        pos = {
-            "symbol": rec.get("symbol"),
-            "side": sig["side"],
-            "action": sig["action"],
-            "strike": sig.get("strike"),
-            "spot": sig.get("spot"),
-            "premium": sig["premium"],
-            "cost_pct": sig["cost_pct"],
-            "target_et": sig.get("target_et"),
-            "created_at": rec.get("created_at"),
-            "record": str(file_path) if file_path else None,
-            "opened_at": datetime.now(ET).isoformat(timespec="seconds"),
-            # exit plan (checked every 30-min pass before the target time):
-            "exit_target": sig.get("exit_target"),   # take-profit: 1-sigma level
-            "exit_stop": sig.get("exit_stop"),       # cut: ~0.4 sigma adverse
-            "sigma_pct": sig.get("est_move_pct"),    # for mark-to-market reprice
-            "minutes_ahead": sig.get("minutes_ahead"),
-            "status": "open",
-        }
-        state["positions"].append(pos)
-        _paper_save(state)
-        return pos
+        basis, basis_src, ch = _entry_basis(sig)
+        made: list[dict] = []
+
+        def _append(state: dict) -> dict:
+            positions = state.setdefault("positions", [])
+            for pos in positions:
+                if _pos_key(pos) == key:
+                    return state          # already open/closed for this prediction
+            pos = {
+                "symbol": rec.get("symbol"),
+                "side": sig["side"],
+                "action": sig["action"],
+                "strike": sig.get("strike"),
+                "spot": sig.get("spot"),
+                # premium = the money actually at risk per share (chain when
+                # the chain was reachable, else the model tenor estimate)
+                "premium": basis,
+                "premium_source": basis_src,
+                "model_premium": sig.get("premium"),
+                "cost_pct": sig["cost_pct"],
+                "target_et": sig.get("target_et"),
+                "created_at": rec.get("created_at"),
+                "record": str(file_path) if file_path else None,
+                "opened_at": datetime.now(ET).isoformat(timespec="seconds"),
+                # exit plan (checked every 30-min pass before the target time):
+                "exit_target": sig.get("exit_target"),   # take-profit: 1-sigma level
+                "exit_stop": sig.get("exit_stop"),       # cut: ~0.4 sigma adverse
+                "sigma_pct": sig.get("est_move_pct"),    # for mark-to-market reprice
+                "minutes_ahead": sig.get("minutes_ahead"),
+                "status": "open",
+            }
+            if ch:
+                pos["chain"] = {"expiry": ch.get("expiry"),
+                                "bid_x100": ch.get("bid_x100"),
+                                "ask_x100": ch.get("ask_x100"),
+                                "mid_x100": ch.get("mid_x100"),
+                                "spread_pct": ch.get("spread_pct")}
+            positions.append(pos)
+            made.append(pos)
+            return state
+
+        atomicio.update_json(PAPER_FILE, _append, _EMPTY_LEDGER)
+        return made[0] if made else None
     except Exception:
         return None
 
 
 def grade_open(now: datetime | None = None) -> list[dict]:
     """Settle every open position whose target has passed. Returns the
-    closed positions (empty list when nothing matured). Never raises."""
+    closed positions (empty list when nothing matured). Never raises.
+
+    Two phases, because settling needs a network price per position: phase one
+    decides what matured and fetches the actuals with NO lock held (holding
+    the ledger lock across Yahoo round-trips would stall maybe_open in the app
+    thread for seconds); phase two applies the settlements inside one short
+    locked update, re-checking each status so a position the score_pass
+    subprocess closed in the meantime is not settled twice.
+    """
+    now = now or datetime.now(ET)
+    from . import scoring
+
+    # phase 1 — decide + fetch, lock-free
+    due: list[tuple[dict, float, str | None]] = []
     try:
-        now = now or datetime.now(ET)
-        from . import scoring
-        state = _paper_load()
-        closed = []
-        for pos in state["positions"]:
+        for pos in _paper_load().get("positions", []):
             if pos.get("status") != "open" or not pos.get("target_et"):
                 continue
             try:
@@ -762,18 +831,47 @@ def grade_open(now: datetime | None = None) -> list[dict]:
                 target = target.replace(tzinfo=ET)
             if now < target:
                 continue
-            actual, _method = scoring.actual_price_at(pos["symbol"], target)
+            actual, method = scoring.actual_price_at(pos["symbol"], target)
             if actual is None:
                 continue  # actual not available yet — try next pass
+            due.append((pos, actual, method))
+    except Exception:
+        return []
+    if not due:
+        return []
+
+    # phase 2 — apply under the lock, re-verifying status. Keyed on the
+    # position's identity tuple, not on object identity: the two phases parse
+    # the ledger separately, so no object survives from one phase to the next.
+    closed: list[dict] = []
+    stamp = {_pos_key(p): (a, m) for p, a, m in due}
+
+    def _apply(state: dict) -> dict:
+        closed.clear()
+        for pos in state.get("positions", []):
+            k = _pos_key(pos)
+            if k not in stamp or pos.get("status") != "open":
+                continue          # already settled by the other process
+            actual, method = stamp[k]
             spot, prem = pos.get("spot"), pos.get("premium") or 0.0
-            move = actual - spot if spot else 0.0
+            if not spot or not prem:
+                # No entry price means there is nothing to grade against. The
+                # old code defaulted the move to 0.0 and booked a clean -100%,
+                # inventing a loss out of a missing field.
+                continue
+            move = actual - spot
             hit = (move > 0) if pos["side"] == "CALL" else (move < 0)
+            # Held to the target, the contract is worth its intrinsic value:
+            # the move on the side we bet, or nothing. abs(move) is only the
+            # payoff because `hit` has already discarded the wrong side.
             settle = abs(move) if hit else 0.0
             outlay = prem * (1 + (pos.get("cost_pct") or 0) / 100.0)
             pnl = settle - outlay
             pos.update({
                 "status": "closed",
                 "actual": actual,
+                # an approximate print must never read as a clean settled win
+                "actual_method": method,
                 "settle": round(settle, 2),
                 "pnl": round(pnl, 2),
                 # return on capital deployed (premium + friction): a total
@@ -783,11 +881,13 @@ def grade_open(now: datetime | None = None) -> list[dict]:
                 "closed_at": now.isoformat(timespec="seconds"),
             })
             closed.append(pos)
-        if closed:
-            _paper_save(state)
-        return closed
+        return state
+
+    try:
+        atomicio.update_json(PAPER_FILE, _apply, _EMPTY_LEDGER)
     except Exception:
         return []
+    return closed
 
 
 def check_exits(now: datetime | None = None) -> list[dict]:
@@ -800,9 +900,12 @@ def check_exits(now: datetime | None = None) -> list[dict]:
     entry's annualized sigma and the REMAINING time; friction split c/2 per
     leg (entry spread + exit spread) instead of the hold-to-expiry c-once.
     Refuses stale prints (last-resort approximate prices are never traded).
-    Only acts during regular hours. Never raises."""
+    Only acts during regular hours. Never raises.
+
+    Two phases for the same reason as grade_open: the price fetch happens
+    lock-free, and only the settlement is applied under the lock."""
+    now = now or datetime.now(ET)
     try:
-        now = now or datetime.now(ET)
         if not config.is_trading_day(now.date()):
             return []
         cm = config.session_close_min(now.date())
@@ -811,10 +914,15 @@ def check_exits(now: datetime | None = None) -> list[dict]:
                               second=0, microsecond=0)
         if not (open_t <= now <= close_t):
             return []
-        from . import scoring
-        state = _paper_load()
-        closed = []
-        for pos in state["positions"]:
+    except Exception:
+        return []
+
+    from . import scoring
+
+    # phase 1 — evaluate the exit plan and mark to market, lock-free
+    hits: list[tuple[dict, str, float, float]] = []   # (pos, reason, price, mark)
+    try:
+        for pos in _paper_load().get("positions", []):
             if pos.get("status") != "open" or not pos.get("target_et"):
                 continue
             try:
@@ -844,16 +952,46 @@ def check_exits(now: datetime | None = None) -> list[dict]:
             sig_pct = pos.get("sigma_pct")
             t0_min = pos.get("minutes_ahead") or 30
             t1_min = max((target - now).total_seconds() / 60.0, 1.0)
+            if not (sig_pct and spot0 > 0):
+                # Without the entry's sigma there is no defensible mark. The
+                # old code left mark at 0.0 and booked a total loss on every
+                # position opened before that field existed — a fabricated
+                # -100% that dragged avg_ret_pct down with data it did not
+                # have. Leave it open; grade_open settles it at the target.
+                continue
             mark = 0.0
-            if sig_pct and spot0 > 0:
+            try:
                 t0 = t0_min / (MINUTES_PER_SESSION * SESSIONS_PER_YEAR)
                 t1 = t1_min / (MINUTES_PER_SESSION * SESSIONS_PER_YEAR)
                 sigma_annual = (sig_pct / 100.0) / math.sqrt(t0)
                 mark = bsm(price, pos.get("strike") or round(spot0), t1,
                            sigma_annual, RISK_FREE_FALLBACK,
                            "call" if call else "put")
+            except Exception:
+                continue
+            hits.append((pos, reason, price, mark))
+    except Exception:
+        return []
+    if not hits:
+        return []
+
+    # phase 2 — apply under the lock, re-verifying status
+    closed: list[dict] = []
+    marks = {_pos_key(p): (r, px, mk) for p, r, px, mk in hits}
+
+    def _apply(state: dict) -> dict:
+        closed.clear()
+        for pos in state.get("positions", []):
+            k = _pos_key(pos)
+            if k not in marks or pos.get("status") != "open":
+                continue          # already closed by the other process
+            reason, price, mark = marks[k]
             prem = pos.get("premium") or 0.0
-            c = (pos.get("cost_pct") or 0) / 200.0  # c/2 friction per leg
+            if not prem:
+                continue
+            # c/2 per leg: entry spread + exit spread sum to the same total
+            # allowance grade_open charges once at hold-to-expiry.
+            c = (pos.get("cost_pct") or 0) / 200.0
             outlay = prem * (1 + c)
             proceeds = mark * (1 - c)
             pnl = proceeds - outlay
@@ -868,11 +1006,13 @@ def check_exits(now: datetime | None = None) -> list[dict]:
                 "closed_at": now.isoformat(timespec="seconds"),
             })
             closed.append(pos)
-        if closed:
-            _paper_save(state)
-        return closed
+        return state
+
+    try:
+        atomicio.update_json(PAPER_FILE, _apply, _EMPTY_LEDGER)
     except Exception:
         return []
+    return closed
 
 
 def stats() -> dict:

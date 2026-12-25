@@ -442,3 +442,162 @@ def test_evaluate_clear_horizon_unaffected(settings_file):
     sig = options.evaluate(_rec())  # default 10:00 -> 10:30, no event
     assert sig["action"] == "CALL"
     assert sig["event"] is None
+
+
+# ------------------------------------------------------- settlement honesty
+#
+# The paper log is the evidence base that gates real money, so a settlement
+# computed from a MISSING field is worse than no settlement: it reads as a
+# real loss and drags avg_ret_pct down with data the system never had.
+
+def _ledger(settings_file, paper_file, positions):
+    paper_file.write_text(json.dumps({"positions": positions}))
+    return paper_file
+
+
+def test_grade_skips_position_with_no_entry_spot(settings_file, paper_file,
+                                                 monkeypatch):
+    """No entry spot means nothing to grade against. The old code defaulted
+    the move to 0.0, called it a miss, and booked a clean -100%."""
+    _ledger(settings_file, paper_file, [{
+        "symbol": "^XSP", "side": "CALL", "premium": 2.0, "cost_pct": 20.0,
+        "spot": None, "target_et": "2026-12-24T10:30:00-05:00",
+        "created_at": "c1", "status": "open",
+    }])
+    monkeypatch.setattr(scoring, "actual_price_at", lambda s, t: (740.0, "test"))
+    assert options.grade_open(
+        now=datetime.fromisoformat("2026-12-24T11:00:00-05:00")) == []
+    assert options.stats()["open"] == 1        # left open, not settled at a loss
+    assert options.stats()["closed"] == 0
+
+
+def test_grade_skips_position_with_no_premium(settings_file, paper_file,
+                                              monkeypatch):
+    _ledger(settings_file, paper_file, [{
+        "symbol": "^XSP", "side": "CALL", "premium": 0, "cost_pct": 20.0,
+        "spot": 735.0, "target_et": "2026-12-24T10:30:00-05:00",
+        "created_at": "c1", "status": "open",
+    }])
+    monkeypatch.setattr(scoring, "actual_price_at", lambda s, t: (740.0, "test"))
+    assert options.grade_open(
+        now=datetime.fromisoformat("2026-12-24T11:00:00-05:00")) == []
+
+
+def test_grade_records_the_price_method(settings_file, paper_file, monkeypatch):
+    """An approximate print must be labelled, so the UI cannot render a
+    stale-price settlement as a clean settled win."""
+    _ledger(settings_file, paper_file, [{
+        "symbol": "^XSP", "side": "CALL", "premium": 1.0, "cost_pct": 20.0,
+        "spot": 735.0, "target_et": "2026-12-24T10:30:00-05:00",
+        "created_at": "c1", "status": "open",
+    }])
+    monkeypatch.setattr(
+        scoring, "actual_price_at",
+        lambda s, t: (740.0, "latest available (approximate, 90 min from target)"))
+    closed = options.grade_open(
+        now=datetime.fromisoformat("2026-12-24T11:00:00-05:00"))
+    assert closed[0]["actual_method"].startswith("latest available")
+
+
+def test_grade_does_not_resettle_a_closed_position(settings_file, paper_file,
+                                                   monkeypatch):
+    """The app thread and score_pass.py settle the same matured position; the
+    second pass must find it closed, not book the same P&L twice."""
+    _ledger(settings_file, paper_file, [{
+        "symbol": "^XSP", "side": "CALL", "premium": 1.0, "cost_pct": 20.0,
+        "spot": 735.0, "target_et": "2026-12-24T10:30:00-05:00",
+        "created_at": "c1", "status": "closed", "ret_pct": 5.0, "pnl": 1.2,
+    }])
+    monkeypatch.setattr(scoring, "actual_price_at", lambda s, t: (740.0, "test"))
+    assert options.grade_open(
+        now=datetime.fromisoformat("2026-12-24T11:00:00-05:00")) == []
+    assert options.stats()["closed"] == 1      # the original, counted once
+
+
+def test_check_exits_skips_position_with_no_sigma(settings_file, paper_file,
+                                                  monkeypatch):
+    """Without the entry sigma there is no defensible mark. Leaving mark at 0
+    booked a fabricated -100% on every position opened before that field."""
+    _ledger(settings_file, paper_file, [{
+        "symbol": "^XSP", "side": "CALL", "premium": 2.0, "cost_pct": 20.0,
+        "spot": 735.0, "strike": 735, "sigma_pct": None, "minutes_ahead": 30,
+        "exit_target": 737.2, "exit_stop": 734.1,
+        "target_et": "2026-12-24T16:00:00-05:00", "created_at": "c1",
+        "status": "open",
+    }])
+    monkeypatch.setattr(scoring, "actual_price_at", lambda s, t: (738.0, "test"))
+    closed = options.check_exits(
+        now=datetime.fromisoformat("2026-12-24T11:00:00-05:00"))
+    assert closed == []
+    assert options.stats()["open"] == 1
+
+
+def test_check_exits_put_side_marks_and_pays(settings_file, paper_file,
+                                             monkeypatch):
+    """The PUT exit path: spot falls to the take-profit, the position closes
+    at a BSM mark, and the return is positive. (No test covered a PUT exit.)"""
+    _ledger(settings_file, paper_file, [{
+        "symbol": "^XSP", "side": "PUT", "premium": 2.0, "cost_pct": 20.0,
+        "spot": 735.0, "strike": 735, "sigma_pct": 0.30, "minutes_ahead": 30,
+        "exit_target": 732.8, "exit_stop": 735.9,
+        "target_et": "2026-12-24T16:00:00-05:00", "created_at": "c1",
+        "status": "open",
+    }])
+    monkeypatch.setattr(scoring, "actual_price_at", lambda s, t: (732.0, "test"))
+    closed = options.check_exits(
+        now=datetime.fromisoformat("2026-12-24T11:00:00-05:00"))
+    assert len(closed) == 1
+    c = closed[0]
+    assert c["exit_reason"] == "TAKE_PROFIT"
+    assert c["mark"] > 0 and c["ret_pct"] > 0
+
+
+def test_open_stores_the_chain_premium_not_the_model_one(settings_file,
+                                                         paper_file,
+                                                         monkeypatch):
+    """The model premium prices a 30-minute tenor no chain sells — roughly 7x
+    below the real contract. Settling on it graded real money at risk against
+    a notional, so avg_ret_pct measured nothing. The chain mid is the basis."""
+    # sigma wide enough that the 1-sigma gain clears the real contract's cost,
+    # so the verdict is not SKIP and a position is actually opened
+    rec = _rec(prob=0.65, sigma=1.20)
+    rec["chain_slice"] = {"expiry": "2026-12-28", "source": "yahoo",
+                          "rows": [{"side": "call", "strike": 735.0,
+                                    "bid": 2.02, "ask": 2.13, "volume": 10}]}
+    assert options.evaluate(rec)["action"] == "CALL"
+    pos = options.maybe_open(rec, "predictions/x.json")
+    assert pos is not None
+    assert pos["premium_source"] == "chain"
+    assert abs(pos["premium"] - 2.075) < 1e-6      # (2.02+2.13)/2 per share
+    # the tenor estimate is kept alongside for the chain-vs-model comparison,
+    # but it is no longer what the position is graded against
+    assert pos["model_premium"] == options.evaluate(rec)["premium"]
+    assert pos["chain"]["bid_x100"] == 202
+    assert pos["chain"]["mid_x100"] == 208
+
+
+def test_open_falls_back_to_the_model_premium_without_a_chain(settings_file,
+                                                              paper_file):
+    pos = options.maybe_open(_rec(prob=0.65), "predictions/x.json")
+    assert pos["premium_source"] == "model"
+    assert pos["premium"] == pos["model_premium"]
+
+
+def test_open_does_not_duplicate_under_concurrent_writers(settings_file,
+                                                          paper_file):
+    """Duplicate check and append happen in one locked transaction, so two
+    processes opening the same prediction cannot both pass the check."""
+    rec = _rec(prob=0.65)
+    assert options.maybe_open(rec, "predictions/x.json") is not None
+    assert options.maybe_open(rec, "predictions/x.json") is None
+    assert options.stats()["open"] == 1
+
+
+def test_corrupt_ledger_is_quarantined_not_replaced(settings_file, paper_file):
+    """A torn ledger must survive: the loader returns the empty default so the
+    app keeps running, but the bytes are moved aside and the next save cannot
+    overwrite them."""
+    paper_file.write_text('{"positions": [{"symbol": "^XS')
+    assert options._paper_load() == {"positions": []}
+    assert list(paper_file.parent.glob("paper_positions.json.corrupt-*"))
+    assert options.maybe_open(_rec(prob=0.65), "predictions/x.json") is not None

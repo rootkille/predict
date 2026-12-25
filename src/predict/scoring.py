@@ -12,16 +12,41 @@ from datetime import datetime
 
 from zoneinfo import ZoneInfo
 
-from . import config, quality
+from . import atomicio, config, quality
 
 ET = ZoneInfo("America/New_York")
 SCORECARD = config.DATA_DIR / "scorecard.json"
 
+# State files that live in DATA_DIR but are NOT prediction records. Kept in
+# one place: this list used to be duplicated in scoring, app.py, options.py
+# and both backfill scripts, and a new state file added to only some of them
+# got parsed as a prediction record.
+STATE_FILES = frozenset({
+    "scorecard.json", "adaptive_state.json", "settings.json", "watchlist.json",
+    "paper_positions.json", "tuning_state.json",
+})
+
+
+def is_state_file(name: str) -> bool:
+    return name in STATE_FILES
+
 
 # ---------------------------------------------------------------- actuals
 
+# How far the newest available bar may sit from the target before an
+# "approximate" grade stops meaning anything. Past this the prediction is not
+# being graded imprecisely — it is being graded against a DIFFERENT DAY's
+# tape, which is not the question that was asked.
+MAX_APPROX_GAP_MIN = 24 * 60
+
+
 def actual_price_at(symbol: str, target: datetime) -> tuple[float | None, str]:
-    """Best-effort actual price at target time. Tries direct feed, then bridge."""
+    """Best-effort actual price at target time. Tries direct feed, then bridge.
+
+    Returns (None, reason) rather than a number it cannot stand behind: a
+    wrong grade is worse than no grade, because it feeds the calibration stats
+    that are injected back into the LLM prompt.
+    """
     h = quality.minute_bars(symbol, period="1d")
     if h is not None and not h.empty:
         from datetime import timedelta
@@ -32,9 +57,14 @@ def actual_price_at(symbol: str, target: datetime) -> tuple[float | None, str]:
     price, method = quality.bridged_price(symbol, target)
     if price is not None:
         return price, method or "bridge"
-    # last resort: latest close if target is in the past and feed is stale
+    # last resort: the newest bar, but ONLY while it is still near the target
     if h is not None and not h.empty:
-        return round(float(h.Close.iloc[-1]), 2), "latest available (approximate)"
+        gap_min = abs((h.index[-1] - target).total_seconds()) / 60.0
+        if gap_min > MAX_APPROX_GAP_MIN:
+            return None, (f"unavailable — target rolled over "
+                          f"{gap_min / 1440:.1f} day(s) before the newest bar")
+        return (round(float(h.Close.iloc[-1]), 2),
+                f"latest available (approximate, {gap_min:.0f} min from target)")
     return None, "unavailable"
 
 
@@ -79,9 +109,14 @@ def score_record(rec: dict) -> dict | None:
         # signed residual: positive = we over-predicted. Used for bias correction.
         score["residual_pct"] = round((pp / actual - 1) * 100, 3)
 
-    # naive baseline: "predict today's spot" — the bar any model must beat
+    # naive baseline: "predict today's spot" — the bar any model must beat.
+    # This used to be a COPY of point_hit, which made the skill-vs-naive trust
+    # meter compare the model against itself and report skill 0 by construction.
+    # It is now the same 0.5% tolerance applied to the naive error, and it no
+    # longer depends on point_hit existing (a record with no point_prediction
+    # used to raise KeyError here).
     score["naive_error_pct"] = round((spot / actual - 1) * 100, 3)
-    score["naive_hit"] = score["point_hit"]  # naive rarely hits 0.5% but recorded for symmetry
+    score["naive_hit"] = abs(spot - actual) <= 0.005 * actual
 
     r85 = pred.get("range_85")
     if r85 and len(r85) == 2:
@@ -160,8 +195,7 @@ def score_all() -> list[dict]:
     legacy_keys = {(e.get("symbol"), e.get("target_et")) for e in existing if not e.get("created_at")}
     backfilled = False
     for f in sorted(config.DATA_DIR.glob("*.json")):
-        if f.name in ("scorecard.json", "adaptive_state.json", "settings.json",
-                      "watchlist.json", "paper_positions.json", "tuning_state.json"):
+        if is_state_file(f.name):
             continue
         try:
             rec = json.loads(f.read_text())
@@ -248,22 +282,69 @@ def score_all() -> list[dict]:
             existing.append(s)
             results.append(s)
     if results or backfilled:
-        SCORECARD.write_text(json.dumps(existing, indent=2))
+        _persist_scorecard(existing)
     return results
 
 
+def _persist_scorecard(mine: list) -> None:
+    """Merge our grades into the on-disk scorecard, under the lock.
+
+    score_all() reads the file and then spends seconds per prediction fetching
+    actual prices before it writes. Holding the lock across that would block
+    every other process for minutes, so the merge happens at the END: re-read
+    whatever is on disk now — another pass may have landed grades while we
+    worked — and append only the keys we are missing.
+
+    This is the fix for the lost-update race. Two passes used to each write
+    their whole in-memory list, so whichever finished second erased the
+    other's grades; and because write_text truncates before writing, a crash
+    mid-write left a file that load_scorecard read as "no history", which the
+    next pass then faithfully overwrote. The entire calibration evidence base
+    could vanish from a single overlap, with nothing logged.
+    """
+    def _merge(cur):
+        if not isinstance(cur, list):
+            cur = []
+        seen = {(e.get("symbol"), e.get("target_et"), e.get("created_at"))
+                for e in cur if isinstance(e, dict)}
+        for e in mine:
+            if not isinstance(e, dict):
+                continue
+            k = (e.get("symbol"), e.get("target_et"), e.get("created_at"))
+            if k in seen:
+                continue
+            seen.add(k)
+            cur.append(e)
+        return cur
+
+    atomicio.update_json(SCORECARD, _merge, [])
+
+
 def load_scorecard() -> list:
-    try:
-        return json.loads(SCORECARD.read_text())
-    except Exception:
-        return []
+    """The scored history. An unreadable file is quarantined, not erased.
+
+    read_json_or_default moves a corrupt scorecard.json aside before
+    returning the empty default, so the grades survive in
+    scorecard.json.corrupt-<ts> and the next save cannot overwrite them.
+    """
+    data = atomicio.read_json_or_default(SCORECARD, [])
+    return data if isinstance(data, list) else []
 
 
 # ---------------------------------------------------------------- calibration stats
 
 def calibration_stats(min_samples: int = 3) -> dict:
     """Rolling accuracy stats + suggested corrections for the prompt."""
-    entries = [e for e in load_scorecard() if "error" not in e]
+    # Approximate grades are excluded here for the SAME reason score_all
+    # keeps them out of the adaptive controller: actual_price_at's last-resort
+    # fallback returns today's close however far the target has rolled over,
+    # so a prediction whose target day has passed gets graded against a price
+    # from a different day. Those used to flow into MAE / Brier / direction
+    # accuracy — and calibration_stats() is injected into the LLM prompt, so
+    # bogus grades were shaping the next prediction.
+    entries = [e for e in load_scorecard()
+               if "error" not in e
+               and "approximate" not in (e.get("actual_method") or "")]
     if len(entries) < min_samples:
         return {"n": len(entries), "note": f"insufficient scored samples (<{min_samples})"}
 
