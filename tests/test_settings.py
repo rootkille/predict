@@ -122,8 +122,22 @@ def test_notify_prediction_sends_and_writes_back(tmp_path, monkeypatch):
     inside its thread and die silently. Pin the whole path."""
     import time
     from predict import telegram
+    # A record that actually carries a prediction: notify_prediction formats
+    # one, and a prediction-less record now takes the ⚠ NO PREDICTION branch
+    # instead — which would leave this test passing without exercising the
+    # 🎯 path it exists to pin.
     fp = tmp_path / "rec.json"
-    fp.write_text(json.dumps({"symbol": "^XSP"}))
+    fp.write_text(json.dumps({
+        "symbol": "^XSP",
+        "created_at": "2026-12-24T10:00:00",
+        "horizon": {"label": "in 30 min",
+                    "target_et": "2026-12-24T10:30:00-05:00",
+                    "trading_minutes_ahead": 30},
+        "snapshot_at_analysis": {"spot": 735.0, "sigma_pct": 0.30},
+        "prediction": {"point_prediction": 737.2, "direction": "up",
+                       "prob_up": 0.62, "range_85": [732.8, 737.2]},
+        "features": {"vol_proxies": {"^VIX1D": 15.0, "^TNX": 4.3}},
+    }))
     seen = {}
 
     def fake_post(method, payload):

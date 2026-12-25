@@ -13,6 +13,14 @@ from . import config
 
 ET = ZoneInfo("America/New_York")
 
+# The shortest stretch of session a day-horizon may name and still be a
+# forecast. options.py refuses to price a move under min_move_pct = 0.15%, and
+# at ~12% annualized vol that 0.15% is about 15 trading minutes: below it the
+# expected move is inside the round-trip cost of any contract and inside the
+# index's own tick. Round the horizon up to the next session instead of
+# publishing a corridor of ±0.0 points.
+MIN_TRADEABLE_MINUTES = 15.0
+
 
 def parse_horizon(horizon: str, now_et: datetime | None = None) -> dict:
     """Parse a horizon string into a target datetime (ET) and minutes-of-session math.
@@ -64,6 +72,18 @@ def parse_horizon(horizon: str, now_et: datetime | None = None) -> dict:
         # the session it landed on may be a HALF day, so re-read the bell there
         cm = config.session_close_min(target.date())
         target = target.replace(hour=cm // 60, minute=cm % 60)
+        # A session that is already effectively over is the same problem one
+        # step later: "close" asked at 15:59 resolves to 16:00 today, one
+        # trading minute ahead, and the sigma it produces rounds to nothing —
+        # a ±0.0-pt corridor and a forecast nobody can act on. _next_session_at
+        # only rolls when the clock time is unreachable, so roll here too when
+        # what is left is shorter than the smallest move worth pricing.
+        if _trading_minutes_between(now_et, target) < MIN_TRADEABLE_MINUTES:
+            nxt = _add_trading_days(target.replace(
+                hour=0, minute=0, second=0, microsecond=0), 1)
+            ncm = config.session_close_min(nxt.date())
+            target = nxt.replace(hour=ncm // 60, minute=ncm % 60)
+            cm, rolled = ncm, True
         label = (f"today's close ({cm // 60:02d}:{cm % 60:02d} ET)" if not rolled
                  else f"{target:%a %m-%d} close ({cm // 60:02d}:{cm % 60:02d} ET)")
 

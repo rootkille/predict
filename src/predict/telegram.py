@@ -119,7 +119,40 @@ _HEAL_ICON = {"band": "📏", "sigma": "📐", "prob": "🎲"}
 
 # ---------------------------------------------------------------- message builders
 
+def fmt_prediction_failed(rec: dict) -> str:
+    """The ⚠ message for an analysis that produced no prediction.
+
+    The prose half of the LLM report usually survives even when its JSON block
+    does not, so the trader is told the read exists and where it is — rather
+    than being shown a hollow 🎯 and left to guess."""
+    hz = rec.get("horizon") or {}
+    f = rec.get("features") or {}
+    flags = [x for x in (rec.get("validation_flags") or []) if x]
+    why = flags[0] if flags else "the model returned no usable prediction"
+    lines = [
+        f"⚠️ <b>{_esc(rec.get('symbol') or '?')} · {_esc(hz.get('label') or '?')}"
+        f" — NO PREDICTION</b>",
+        _esc(why),
+    ]
+    spot = f.get("spot")
+    if spot is not None:
+        lines.append(f"spot was {_esc(spot)}; nothing was forecast, scored or "
+                     f"traded from this run")
+    if (rec.get("report_markdown") or "").strip():
+        lines.append("the model's written read is in the dashboard and the "
+                     "record — it is not graded and is not a trade")
+    return "\n".join(lines)
+
+
 def fmt_prediction(rec: dict, stats: dict | None = None) -> str:
+    # A record whose prediction failed to parse is not a prediction. Left to
+    # run the normal path it rendered as "→ —", "point None", and a 1σ corridor
+    # of ±0.0 pts — a message that looks like a verdict and carries none, and
+    # on 2026-12-25 12:28 ET it went to the chat exactly like that (record
+    # ^XSP_20261225_122817, message 53). Say what happened instead.
+    if not rec.get("prediction"):
+        return fmt_prediction_failed(rec)
+
     p = rec.get("prediction") or {}
     snap = rec.get("snapshot_at_analysis") or {}
     f = rec.get("features") or {}

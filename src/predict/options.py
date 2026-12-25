@@ -290,14 +290,22 @@ def strike_delta(chain_slice: dict | None, spot: float | None, side: str,
 
 # ---------------------------------------------------------------- verdict
 
+# The fallbacks, named so another module can reason about them. features.py
+# derives its minimum tradeable horizon from min_move_pct: a horizon shorter
+# than the smallest move worth pricing is not a forecast.
+DEFAULT_CONFIG = {
+    "enabled": True, "call_min_prob": 0.60, "put_max_prob": 0.40,
+    "flip_margin": 0.10,
+    "min_move_pct": 0.15, "max_vix1d": 30.0, "cost_pct": 20.0,
+}
+
+
 def _cfg() -> dict:
     from . import settings
     try:
         return settings.load()["options"]
     except Exception:
-        return {"enabled": True, "call_min_prob": 0.60, "put_max_prob": 0.40,
-                "flip_margin": 0.10,
-                "min_move_pct": 0.15, "max_vix1d": 30.0, "cost_pct": 20.0}
+        return dict(DEFAULT_CONFIG)
 
 
 def enabled() -> bool:

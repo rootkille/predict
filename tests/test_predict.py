@@ -120,6 +120,41 @@ def test_trading_day_targets_skip_christmas():
     assert h["target_et"].startswith("2026-12-28T16:00")
 
 
+def test_close_asked_minutes_before_the_bell_rolls_to_the_next_session():
+    """"close" at 15:59 named a horizon one trading minute long: sigma rounds
+    to nothing, the corridor is ±0.0 pts, and the model still writes a thesis
+    for it. Anything shorter than the smallest move worth pricing has to roll
+    to the next session's bell instead."""
+    now = datetime(2026, 12, 23, 15, 59, tzinfo=ET)
+    h = features.parse_horizon("close", now)
+    assert h["trading_minutes_ahead"] >= features.MIN_TRADEABLE_MINUTES
+    assert not h["target_et"].startswith("2026-12-23")
+    assert "12-24" in h["label"]          # and it says so: Thu, half-day bell
+
+
+def test_close_with_a_tradeable_stretch_left_is_left_alone():
+    """The floor is a floor, not a rule that the day horizon is always a full
+    session: 20 minutes out is a short but real forecast and must stay today."""
+    now = datetime(2026, 12, 23, 15, 40, tzinfo=ET)
+    h = features.parse_horizon("close", now)
+    assert h["target_et"].startswith("2026-12-23T16:00")
+    assert h["trading_minutes_ahead"] == 20.0
+    assert h["label"].startswith("today's close")
+
+
+def test_the_tradeable_floor_matches_the_option_cost_floor():
+    """MIN_TRADEABLE_MINUTES is not an arbitrary number: it is where a ~12%
+    annualized vol produces options.py's min_move_pct of 0.15%. If the two
+    drift apart the horizon floor stops meaning "worth pricing"."""
+    from predict import options
+    vol = 12.0  # annualized %, the level XSP traded at through Dec 2026
+    per_year = options.MINUTES_PER_SESSION * options.SESSIONS_PER_YEAR
+    t = features.MIN_TRADEABLE_MINUTES
+    sigma_pct = vol * ((t / per_year) ** 0.5)
+    assert sigma_pct == pytest.approx(
+        options.DEFAULT_CONFIG["min_move_pct"], abs=0.02)
+
+
 def test_relative_clamp_uses_half_day_close():
     # on Dec 24 the 13:00 bell ends the session: a 12:45 "30m" clamps to 13:00
     now = datetime(2026, 12, 24, 12, 45, tzinfo=ET)

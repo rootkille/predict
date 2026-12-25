@@ -265,6 +265,29 @@ def test_fmt_prediction_shows_expected_move(settings_file):
     assert "UP" in msg and "P(up)" in msg
 
 
+def test_a_record_with_no_prediction_is_not_pushed_as_a_prediction(settings_file):
+    """2026-12-25 12:28 ET the pipeline stored and pushed a record whose
+    prediction had failed to parse. fmt_prediction rendered it as "→ —",
+    "point None" and a 1σ corridor of ±0.0 pts — a message shaped exactly like
+    a verdict carrying none of one, and it reached the chat (message 53).
+    An unparseable prediction must say so, not dress it up."""
+    from predict import telegram
+    rec = _rec(prob=0.62)
+    rec["prediction"] = None
+    rec["validation_flags"] = ["prediction JSON missing or unparseable"]
+    rec["report_markdown"] = "## Snapshot\nthe tape is stale ..."
+    msg = telegram.fmt_prediction(rec)
+
+    assert "NO PREDICTION" in msg
+    assert "prediction JSON missing or unparseable" in msg
+    # the shape of a verdict must be gone
+    assert "None" not in msg
+    assert "1σ" not in msg
+    assert "tradeable" not in msg
+    # and the trader is told where the surviving prose went
+    assert "dashboard" in msg
+
+
 def test_tradeable_tag_follows_verdict(settings_file):
     """The 1σ corridor is a bound, not advice: the tag must follow the verdict,
     or SKIP sits under its own contradiction (observed in the field)."""
