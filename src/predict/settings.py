@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 
 from . import atomicio, config
 
@@ -26,6 +27,14 @@ DEFAULTS = {
     },
     "predict": {
         "default_horizon": "close",
+    },
+    "server": {
+        # Shared secret for the HTTP API. Empty (the default) means no auth:
+        # anything that can reach the port can reset calibration, rewrite
+        # settings and spend a model call. Set it in .env as PREDICT_TOKEN, or
+        # here from the UI, and every non-loopback /api/ request must present
+        # it. The UI remembers it in localStorage and sends X-Predict-Token.
+        "api_token": "",
     },
     "options": {
         "enabled": True,        # CALL/PUT/SKIP verdicts + paper loop
@@ -52,6 +61,7 @@ WRITABLE = {
     "telegram": {"enabled": bool, "bot_token": str,
                  "default_chat_id": str, "dm_chat_id": str},
     "predict": {"default_horizon": str},
+    "server": {"api_token": str},
     "options": {"enabled": bool, "call_min_prob": float, "put_max_prob": float,
                 "flip_margin": float,
                 "min_move_pct": float, "max_vix1d": float, "cost_pct": float,
@@ -131,6 +141,12 @@ def public_view() -> dict:
     st["telegram"]["bot_token"] = ""  # write-only via the API
     st["telegram"]["token_set"] = bool(tok)
     st["telegram"]["token_mask"] = ("…" + tok[-4:]) if len(tok) > 4 else ""
+    # Same treatment for the API token: an endpoint that handed it back would
+    # hand the key to whoever asked, which is the one thing it is guarding.
+    at = api_token()
+    st["server"]["api_token"] = ""
+    st["server"]["api_token_set"] = bool(at)
+    st["server"]["api_token_mask"] = ("…" + at[-4:]) if len(at) > 4 else ""
     return st
 
 
@@ -155,3 +171,11 @@ def tg_dm_chat() -> str:
 
 def default_horizon() -> str:
     return load()["predict"]["default_horizon"] or "close"
+
+
+def api_token() -> str:
+    """The shared secret for the HTTP API, or "" for no auth.
+
+    settings.json wins over PREDICT_TOKEN so the token can be rotated from the
+    UI without a restart, but .env still supplies the boot-time default."""
+    return load()["server"]["api_token"] or os.environ.get("PREDICT_TOKEN", "").strip()

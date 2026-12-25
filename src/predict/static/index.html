@@ -372,6 +372,14 @@
      "do nothing" that is invisible is a "do nothing" the trader re-litigates.
      Contrast: every string here clears 4.5:1 on --panel. --faint (2.9:1) is
      reserved for decoration, never for a number or a warning. */
+  /* Hidden unless the server says 401. Red, not amber: until the token is
+     entered there is no data on this page at all. */
+  .authbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    border: 1px solid var(--red); border-radius: var(--radius);
+    background: rgba(229,83,75,.10); color: var(--text);
+    padding: 10px 14px; margin-bottom: 12px; font-size: 13px; }
+  .authbar[hidden] { display: none; }
+  .authbar span { color: var(--muted); }
   .ticket { border: 1px solid var(--border); border-radius: var(--radius);
     background: var(--panel); box-shadow: var(--shadow); overflow: hidden;
     margin-bottom: 14px; }
@@ -457,6 +465,16 @@
       <input type="text" id="wl-add" placeholder="+ add symbol" style="width:110px;padding:4px 8px;font-size:12px"
              autocomplete="off" spellcheck="false">
     </div>
+  </div>
+
+  <!-- Shown only when the server rejects a call for want of a token. Hidden
+       by default; noteUnauthorized() reveals it. -->
+  <div class="authbar" id="authbar" hidden>
+    <b>This server has an API token set and this page is not sending it.</b>
+    <span>Every panel below will stay empty until you enter it.</span>
+    <input type="password" id="auth-tok" placeholder="API token"
+           onchange="setApiToken(this.value); location.reload();"
+           style="max-width:220px">
   </div>
 
   <div class="status" id="status" style="margin-bottom:12px"></div>
@@ -621,6 +639,48 @@
 
 <script>
 const $ = id => document.getElementById(id);
+
+/* ---- API auth -------------------------------------------------------
+ * The port is bound to 0.0.0.0 so the UI is reachable from the LAN, which
+ * also makes every destructive route reachable from the LAN. When the server
+ * has a token set, every /api/ call needs it. One fetch wrapper covers all 30
+ * call sites instead of threading a header argument through each.
+ * localStorage, not a query string: a URL token lands in access logs, browser
+ * history and any Referer the page emits. */
+const TK_KEY = 'predict.api_token';
+const apiToken = () => (localStorage.getItem(TK_KEY) || '').trim();
+const _fetch = window.fetch.bind(window);
+window.fetch = (url, opts) => {
+  const t = apiToken();
+  if (!t || typeof url !== 'string' || url.indexOf('/api/') !== 0) return _fetch(url, opts);
+  opts = Object.assign({}, opts, {headers: Object.assign({}, (opts && opts.headers) || {},
+                                                          {'X-Predict-Token': t})});
+  return _fetch(url, opts).then(r => { if (r.status === 401) noteUnauthorized(); return r; });
+};
+function setApiToken(v) {
+  v = (v || '').trim();
+  if (v) localStorage.setItem(TK_KEY, v); else localStorage.removeItem(TK_KEY);
+}
+/* A 401 from a wrong or missing token looks like every other failure in the
+ * UI — an empty panel, a silent catch — so surface it once, loudly. */
+function noteUnauthorized() {
+  const b = document.getElementById('authbar');
+  if (b) b.hidden = false;
+}
+/* Called at boot and after a token change: if the server has a token and this
+ * browser does not, say so up front rather than letting every panel come up
+ * empty and look like a bug in the app. */
+function noteAuthState() {
+  fetch('/api/settings').then(r => {
+    if (r.status === 401) { noteUnauthorized(); return null; }
+    return r.json();
+  }).then(s => {
+    const b = document.getElementById('authbar');
+    if (!b || !s) return;
+    if (s.server && s.server.api_token_set && !apiToken()) b.hidden = false;
+  }).catch(() => {});
+}
+
 const state = {
   symbol: '^XSP', lastUpdate: null, marketOpen: true, marketState: null,
   tracking: null, livePollMs: 10000, liveTimer: null, tickTimer: null,
@@ -1775,7 +1835,7 @@ async function loadSettings() {
     fetch('/api/options').then(r => r.json()).catch(() => ({})),
   ]);
   const tg = s.telegram || {}, pr = s.predict || {}, tgs = sys.telegram || {};
-  const op = opt.settings || {}, ops = opt.stats || {};
+  const op = opt.settings || {}, ops = opt.stats || {}, sv = s.server || {};
   const healRows = Object.entries(heal).map(([sym, h]) =>
     '<tr><td style="font-weight:700">' + sEsc(sym) + '</td>' +
     '<td>×' + h.band_scale_applied + '</td><td>×' + h.sigma_scale_applied + '</td>' +
@@ -1814,6 +1874,14 @@ async function loadSettings() {
     '<div class="set-row"><label></label>' +
       '<button class="set-btn" onclick="testTelegram()">Send test message</button>' +
       '<span class="hint" id="tg-test-status"></span></div>' +
+  '</div>' +
+  '<div class="set-sec"><h3>Server access <span class="hint">— the port is bound to 0.0.0.0, so this is the only thing between the LAN and your settings</span></h3>' +
+    '<div class="set-row"><label>API token</label>' +
+      '<input type="password" id="set-tok" value="' + sEsc(apiToken()) + '" placeholder="' +
+        (sv.api_token_set ? 'set (' + sEsc(sv.api_token_mask || '') + ')' : 'not set') + '" ' +
+        'style="max-width:220px" onchange="setApiToken(this.value); patchSettings({server:{api_token:this.value}}).then(()=>{noteAuthState();})">' +
+      '<span class="hint">stored on this browser only, and sent as X-Predict-Token. ' +
+        'Set it here to lock the API; clear the field to unlock. Loopback callers never need it.</span></div>' +
   '</div>' +
   '<div class="set-sec"><h3>Prediction defaults</h3>' +
     '<div class="set-row"><label>Default horizon</label>' +
@@ -2018,6 +2086,7 @@ async function archiveScorecard() {
   } else setFlash('✗ ' + (j.error || 'failed'), true);
 }
 
+noteAuthState();
 pollLive();
 loadLatest();
 loadWatchlist();

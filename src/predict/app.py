@@ -1,12 +1,14 @@
 """FastAPI web UI for the predict tool."""
 from __future__ import annotations
 
+import hmac
 import json
+import os
 import pathlib
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -148,6 +150,7 @@ def _live_loop() -> None:
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     import threading
+    _warn_on_open_bind()
     threading.Thread(target=_autorefresh_loop, name="autorefresh",
                      daemon=True).start()
     threading.Thread(target=_scheduler_loop, name="scheduler",
@@ -157,7 +160,66 @@ async def _lifespan(_app: FastAPI):
     yield
 
 
+# --------------------------------------------------------------- API auth
+
+_LOOPBACK = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+def _warn_on_open_bind() -> None:
+    """Say out loud, every boot, that the port is open and the API is unlocked.
+
+    The destructive routes — calibration reset, settings patch, options reset —
+    have no other protection than the network they sit behind, and the bind was
+    widened to 0.0.0.0 on purpose so the UI is reachable from the LAN. A
+    one-line note in the container log is the cheapest place to make that a
+    fact the operator has actually seen."""
+    from . import settings as settings_mod
+    host = os.environ.get("PREDICT_HOST", "0.0.0.0")
+    if host in ("127.0.0.1", "localhost"):
+        return
+    if settings_mod.api_token():
+        print(f"[auth] bound to {host} — /api/ requires X-Predict-Token "
+              f"from non-loopback clients", flush=True)
+    else:
+        print(f"[auth] WARNING bound to {host} with NO API token — anything "
+              f"that can reach port 8777 can reset calibration, rewrite "
+              f"settings and trigger analyses. Set PREDICT_TOKEN in .env, or "
+              f"PREDICT_HOST=127.0.0.1.", flush=True)
+
+
 app = FastAPI(title="predict", lifespan=_lifespan)
+
+
+@app.middleware("http")
+async def _require_token(request: Request, call_next):
+    """Gate /api/ on a shared secret. Not the HTML shell.
+
+    A browser that cannot load the page has no way to be given the token, so
+    the page itself stays open — it is an empty shell with no data in it.
+    Everything behind /api/ is the app's state, including the routes that
+    delete it."""
+    path = request.url.path
+    if not path.startswith("/api/"):
+        return await call_next(request)
+    from . import settings as settings_mod
+    want = settings_mod.api_token()
+    if not want:
+        return await call_next(request)          # unlocked — boot warned about it
+    client = request.client.host if request.client else ""
+    if client in _LOOPBACK:
+        return await call_next(request)
+    got = request.headers.get("x-predict-token", "") or ""
+    if not got:
+        authz = request.headers.get("authorization", "") or ""
+        if authz[:7].lower() == "bearer ":
+            got = authz[7:].strip()
+    # compare_digest on str raises on non-ASCII, which a client can send
+    # deliberately; bytes compare does not.
+    if got and hmac.compare_digest(got.encode("utf-8", "surrogateescape"),
+                                   want.encode("utf-8")):
+        return await call_next(request)
+    return JSONResponse({"error": "unauthorized — send X-Predict-Token"},
+                        status_code=401)
 
 
 class AnalyzeRequest(BaseModel):
