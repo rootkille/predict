@@ -6,7 +6,7 @@ import pathlib
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -477,6 +477,25 @@ def _lan_ips() -> list[str]:
     except Exception:
         pass
     return ips
+
+
+@app.get("/api/ticket")
+def api_ticket(symbol: str):
+    """The DAY ticket: direction (CALL/PUT/SKIP) → the number to bid → when
+    to sell, in dollars per contract, from the live chain. This is the top
+    of the page; the 30-minute slots below it are timing aids, not the plan.
+
+    Never 500s on a missing chain or a missing day record — it downgrades to
+    an explicit 'cannot trade this' with the reason, because a ticket that
+    invents a price is worse than no ticket."""
+    symbol = symbol.strip().upper()
+    if not symbol:
+        raise HTTPException(status_code=400, detail="symbol is required")
+    try:
+        from . import ticket as ticket_mod
+        return ticket_mod.build(symbol)
+    except Exception as e:
+        return _fail("GET /api/ticket", e)
 
 
 @app.get("/api/options")

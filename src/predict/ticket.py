@@ -1,0 +1,577 @@
+"""The trade ticket: direction for the DAY → the number to bid → when to sell.
+
+Three questions, answered in order, each from numbers the trader can check:
+
+1. DIRECTION. Which side of the day — CALL or PUT, or nothing worth doing.
+   The intraday board answers "what happened in the last 30 minutes"; this
+   answers "what is today". It is the day-horizon prediction's P(up), the
+   same calibrated number the verdict layer gates on, confirmed against the
+   slots that have already closed. A day thesis the tape is contradicting is
+   not a direction, it is a hope, so disagreement demotes it to SKIP.
+
+2. BID. The limit price to work, taken from the LIVE chain at the strike you
+   would actually buy — not from the model. The model prices a 30-minute
+   tenor that no exchange sells; it has been observed quoting ~$29/contract
+   against a real chain mid of ~$207. Every number in this step is the
+   chain's, labelled with when it was quoted.
+
+3. EXIT. Take-profit at the 1-sigma level, cut at ~0.4 sigma adverse, out by
+   the time stop — in index points AND in dollars per contract, because a
+   small account sizes by dollars.
+
+WHAT THIS IS NOT. There is no such thing as a risk-free trade, and this
+module refuses to imply one. The maximum loss is stated on the ticket: the
+premium paid plus the round-trip cost, per contract, times the contract
+count. A ticket that cannot price that loss cannot be traded, and says so.
+
+Nothing here raises into the caller: a missing chain, a missing day record or
+a dead feed downgrades the ticket to an explicit "cannot trade this", never
+to a confident number built on nothing.
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from . import config
+
+ET = ZoneInfo("America/New_York")
+
+# ATM identity, not a knob — the same constant the verdict layer uses, so the
+# ticket and the verdict can never disagree about what a point of spot is
+# worth on the contract.
+from .options import ATM_DELTA  # noqa: E402
+
+# One equity index option = 100 units of the index. Same literal the verdict
+# layer multiplies by; there is no named constant for it over there either.
+CONTRACT_MULT = 100.0
+
+# Round-trip commission in cents per contract, when settings do not say.
+# $0.65 a leg is a common US retail rate for an index option; several brokers
+# charge nothing, and the difference is the whole trade at these premiums —
+# $1.30 of friction on a $1.65 contract is 79% of the money at risk. So it is
+# a SETTING, not an assumption this module gets to make for you. The SPREAD is
+# not in here: that is measured off the live quote per trade, because a flat
+# guess is exactly what made the old cost model wrong in both directions.
+COMMISSION_RT_X100 = 130.0
+
+
+# ------------------------------------------------------------------ inputs
+
+def _day_record(symbol: str, now: datetime) -> dict | None:
+    """The stored prediction whose horizon IS the day — the one that answers
+    "where does today close", as opposed to the 30-minute slot calls."""
+    from . import scoring
+    target_day = now.date()
+    best = None
+    try:
+        for f in sorted(config.DATA_DIR.glob("*.json"), reverse=True):
+            if scoring.is_state_file(f.name):
+                continue
+            try:
+                rec = json.loads(f.read_text())
+            except Exception:
+                continue
+            if (rec.get("symbol") or "").upper() != symbol.upper():
+                continue
+            hz = rec.get("horizon") or {}
+            tgt = hz.get("target_et")
+            if not tgt:
+                continue
+            try:
+                t = datetime.fromisoformat(tgt)
+            except Exception:
+                continue
+            if t.tzinfo is None:
+                t = t.replace(tzinfo=ET)
+            if t.date() != target_day:
+                continue
+            # the day ticket wants the CLOSE, not a 30-min slot that happens
+            # to expire later the same day
+            if (hz.get("label") or "").lower().startswith("in "):
+                continue
+            if best is None:
+                best = rec
+    except Exception:
+        return None
+    return best
+
+
+def _slot_consensus(symbol: str, now: datetime) -> dict:
+    """What the 30-minute slots that have ALREADY CLOSED actually did.
+
+    This is evidence, not a signal: it cannot tell you where the day goes,
+    but it can tell you whether the day thesis is being contradicted. Read
+    from the session board because that is where slot status and the graded
+    hit rate are computed — reimplementing it here would let the two drift.
+    On a holiday or a pre-open the board has nothing done, and this is empty,
+    which correctly means "no evidence either way"."""
+    from . import session as session_mod
+    out = {"done": 0, "up": 0, "down": 0, "flat": 0, "calls": [], "as_of": None}
+    try:
+        board = session_mod.board(symbol, now)
+        slots = board.get("slots") or []
+    except Exception:
+        return out
+    for s in slots:
+        if s.get("status") != "done":
+            continue
+        d = s.get("actual_dir")
+        if not d:
+            continue
+        out["done"] += 1
+        out[d if d in ("up", "down") else "flat"] += 1
+        out["as_of"] = s["start"]
+        p = s.get("prediction") or {}
+        if p.get("direction"):
+            out["calls"].append({"slot": s["start"], "direction": p["direction"],
+                                 "hit": p.get("hit")})
+    return out
+
+
+# ------------------------------------------------------------------ step 1
+
+def direction(symbol: str, rec: dict | None, consensus: dict,
+              cfg: dict, now: datetime) -> dict:
+    """CALL / PUT / SKIP for the day, with the evidence behind it."""
+    out = {"action": "SKIP", "side": None, "prob_up": None, "source": None,
+           "reasons": [], "confidence": None}
+
+    if not cfg.get("enabled", True):
+        out["reasons"].append("options layer disabled in settings")
+        return out
+
+    prob = None
+    if rec:
+        pr = rec.get("prediction") or {}
+        prob = pr.get("prob_up")
+        out["source"] = "day-horizon prediction"
+        out["as_of"] = rec.get("created_at")
+        out["confidence"] = pr.get("confidence")
+    if prob is None:
+        out["reasons"].append(
+            "no day-horizon prediction stored for today — run an analysis "
+            "with the 'close' horizon first")
+        return out
+
+    out["prob_up"] = round(float(prob), 3)
+    p = float(prob)
+
+    # --- the tape has to agree, or the day thesis is contradicted -----------
+    disagree = []
+    done = consensus.get("done") or 0
+    if done:
+        up, down = consensus.get("up", 0), consensus.get("down", 0)
+        # a clear majority against the lean, on slots that have closed
+        if p >= cfg["call_min_prob"] and down > up:
+            disagree.append(f"{down} of {done} closed slots went DOWN against a CALL lean")
+        elif p <= cfg["put_max_prob"] and up > down:
+            disagree.append(f"{up} of {done} closed slots went UP against a PUT lean")
+        hits = [c for c in consensus.get("calls", []) if c.get("hit") is not None]
+        if len(hits) >= 2:
+            wrong = sum(1 for c in hits if not c["hit"])
+            if wrong == len(hits):
+                disagree.append(
+                    f"every slot call so far ({len(hits)}) has been wrong")
+    out["slots"] = {"done": done, "up": consensus.get("up", 0),
+                    "down": consensus.get("down", 0), "disagree": disagree}
+
+    # --- the move has to be worth trading ----------------------------------
+    move_pct = ((rec.get("features") or {}).get("horizon_sigma_pct")
+                or (rec.get("snapshot_at_analysis") or {}).get("sigma_pct"))
+    out["expected_move_pct"] = move_pct
+    if move_pct is not None and move_pct < cfg["min_move_pct"]:
+        out["reasons"].append(
+            f"expected move {move_pct:.2f}% is under the {cfg['min_move_pct']}% "
+            f"floor — the spread would eat it")
+
+    vix = ((rec.get("features") or {}).get("vol_proxies") or {}).get("^VIX1D")
+    out["vix1d"] = vix
+    if vix is not None and vix > cfg["max_vix1d"]:
+        out["reasons"].append(f"VIX1D {vix:.1f} is above the {cfg['max_vix1d']} veto")
+
+    if disagree:
+        out["reasons"].extend(disagree)
+    if out["reasons"]:
+        return out
+
+    if p >= cfg["call_min_prob"]:
+        out["action"], out["side"] = "CALL", "CALL"
+    elif p <= cfg["put_max_prob"]:
+        out["action"], out["side"] = "PUT", "PUT"
+    else:
+        out["reasons"].append(
+            f"P(up) {p:.2f} sits in the coin-flip band "
+            f"({cfg['put_max_prob']:.2f}–{cfg['call_min_prob']:.2f}) — no edge")
+    return out
+
+
+# ------------------------------------------------------------------ step 2
+
+def _nearest_row(chain: dict | None, spot: float | None, side: str) -> dict | None:
+    """The strike closest to spot on this side.
+
+    `data.chain_row_for` only matches an EXACT strike, which is right for a
+    lookup the caller picked — but the strike list is not guaranteed to
+    contain round(spot): XSP quotes 1-wide, SPX 5-wide, and some series go
+    wider still. The ticket's job is to name a tradeable strike, so it picks
+    the nearest and refuses rather than guessing when none is quoted."""
+    if not chain or not spot:
+        return None
+    want = side.lower()   # the chain says "call"/"put"; the ticket says "CALL"
+    rows = [r for r in (chain.get("rows") or [])
+            if r.get("side") == want and r.get("strike") is not None]
+    if not rows:
+        return None
+    return min(rows, key=lambda r: abs(float(r["strike"]) - float(spot)))
+
+
+def bid(side: str, chain: dict | None, spot: float | None,
+        cfg: dict, sigma_pct: float | None) -> dict:
+    """The number to bid, from the chain you can actually trade.
+
+    Returns action='no-quote' rather than a model number when the chain is
+    unreachable: a limit price invented from a 30-minute tenor model is worse
+    than no price, because it looks like one."""
+    out = {"action": "no-quote", "source": None, "reasons": []}
+    if side not in ("CALL", "PUT"):
+        out["reasons"].append("no direction — nothing to bid")
+        return out
+    if not chain or not chain.get("rows"):
+        out["reasons"].append(
+            "no live chain quote — do not trade blind; open the broker chain "
+            "and read the bid/ask yourself")
+        return out
+
+    row = _nearest_row(chain, spot, side)
+    if row is None:
+        out["reasons"].append(
+            f"no {side} quote at the money in the {chain.get('expiry')} "
+            f"slice — read the strike off the broker chain")
+        return out
+    if not row.get("bid") or not row.get("ask"):
+        out["reasons"].append(
+            f"the {row.get('strike')}{side[0]} quote is one-sided or empty — "
+            f"do not work an order into a market with no other side")
+        return out
+
+    bid_x100 = round(float(row["bid"]) * 100.0)
+    ask_x100 = round(float(row["ask"]) * 100.0)
+    mid_x100 = (bid_x100 + ask_x100) / 2.0
+    spread_pct = round((ask_x100 - bid_x100) / mid_x100 * 100.0, 1) if mid_x100 else None
+
+    # Work the limit AT the mid. Crossing to the ask pays the whole spread up
+    # front on a trade whose whole edge is thinner than the spread.
+    limit_x100 = round(mid_x100)
+    walk_x100 = round((ask_x100 - bid_x100) / 2.0)
+
+    # does the move pay for it? 1 sigma of spot, at ATM delta, in dollars
+    gain_x100 = None
+    if sigma_pct and spot:
+        gain_x100 = round(ATM_DELTA * (sigma_pct / 100.0 * spot) * CONTRACT_MULT)
+
+    out.update({
+        "action": "quote",
+        "side": side,
+        "expiry": chain.get("expiry"),
+        "strike": row.get("strike"),
+        "bid_x100": bid_x100,
+        "ask_x100": ask_x100,
+        "mid_x100": round(mid_x100),
+        "limit_x100": limit_x100,
+        "walk_up_x100": walk_x100,
+        "never_above_x100": ask_x100,
+        "spread_pct": spread_pct,
+        "volume": row.get("volume"),
+        "quoted_at": chain.get("fetched_at"),
+        "source": chain.get("source"),
+        "gain_x100": gain_x100,
+        # the honest cost of being wrong about the fill: you paid the ask, the
+        # position is worth the bid the moment it is open
+        "immediate_loss_x100": ask_x100 - bid_x100,
+    })
+    return out
+
+
+# ------------------------------------------------------------------ step 3
+
+def exit_plan(side: str, spot: float | None, sigma_pct: float | None,
+              bid_out: dict, cfg: dict, now: datetime,
+              close_min: int | None = None) -> dict:
+    """Take-profit, cut, and out-by — in points and in dollars per contract.
+
+    The levels are the signal's own: take-profit is the 1-sigma move the
+    prediction actually claims, the cut is where ~half the premium is gone,
+    and the time stop is the theta cliff. Marking them in dollars is what
+    makes them usable — a small account does not think in index points."""
+    out = {"action": "none", "reasons": []}
+    if side not in ("CALL", "PUT") or not spot:
+        out["reasons"].append("no direction or no spot — nothing to plan an exit for")
+        return out
+    if not sigma_pct:
+        out["reasons"].append(
+            "no volatility estimate for this horizon — the levels would be "
+            "invented, so there are none")
+        return out
+
+    call = side == "CALL"
+    pts = sigma_pct / 100.0 * spot
+    adverse = 0.4 * pts
+    tp = round(spot + pts, 2) if call else round(spot - pts, 2)
+    sl = round(spot - adverse, 2) if call else round(spot + adverse, 2)
+
+    # out-by: the session bell. Holding past it turns a day trade into an
+    # overnight position with an expiry attached.
+    cm = close_min if close_min is not None else config.session_close_min(now.date())
+    out_by = now.replace(hour=cm // 60, minute=cm % 60, second=0, microsecond=0)
+    if now >= out_by:
+        out_by = out_by + timedelta(days=1)
+        while not config.is_trading_day(out_by.date()):
+            out_by = out_by + timedelta(days=1)
+
+    out.update({
+        "action": "plan",
+        "side": side,
+        "take_profit": tp,
+        "cut": sl,
+        "out_by": out_by.strftime("%H:%M"),
+        "out_by_date": out_by.date().isoformat(),
+        "sigma_pts": round(pts, 2),
+        "adverse_pts": round(adverse, 2),
+    })
+
+    limit_x100 = bid_out.get("limit_x100")
+    if not limit_x100:
+        out["reasons"].append(
+            "no contract quote — the levels above are index points only, "
+            "with no dollar value attached")
+        return out
+
+    # --- the dollars -------------------------------------------------------
+    # A contract's value moves ~delta x the index move. Everything else here
+    # is friction, and the friction is MEASURED from the quote in front of us
+    # (you cross the spread in and out) plus a commission allowance — not a
+    # flat percentage of the premium. A flat 20% is a fine blanket guess when
+    # nobody has seen the chain; once the chain is in hand it understates a
+    # wide-spread trade and overstates a tight one, and the ticket would be
+    # pricing risk it has already looked up.
+    spread_x100 = bid_out.get("ask_x100", 0) - bid_out.get("bid_x100", 0)
+    comm_x100 = cfg.get("commission_rt_x100")
+    comm_x100 = COMMISSION_RT_X100 if comm_x100 is None else float(comm_x100)
+    friction_x100 = round(spread_x100 + comm_x100)
+
+    # worth at the take-profit / at the cut, holding delta and time value
+    # roughly put (delta rises into the move, theta takes some back)
+    delta_pts_x100 = ATM_DELTA * CONTRACT_MULT
+    tp_value_x100 = round(limit_x100 + delta_pts_x100 * pts)
+    cut_value_x100 = round(limit_x100 - delta_pts_x100 * adverse)
+
+    profit_x100 = tp_value_x100 - limit_x100 - friction_x100
+    loss_x100 = limit_x100 - cut_value_x100 + friction_x100
+    # the worst case is not the cut: it is the contract going to zero
+    max_loss_x100 = limit_x100 + friction_x100
+
+    out.update({
+        "limit_x100": limit_x100,
+        "tp_value_x100": tp_value_x100,
+        "cut_value_x100": cut_value_x100,
+        "profit_x100": profit_x100,
+        "loss_x100": loss_x100,
+        "max_loss_x100": max_loss_x100,
+        "friction_x100": friction_x100,
+        "reward_risk": (round(profit_x100 / loss_x100, 2)
+                        if loss_x100 and loss_x100 > 0 else None),
+        # index points the spot has to travel before the trade is level
+        "breakeven_move": round(friction_x100 / delta_pts_x100, 2),
+        "commission_rt_x100": comm_x100,
+    })
+    return out
+
+
+# ------------------------------------------------------------------ assemble
+
+def _live_spot(symbol: str, fallback: float | None) -> tuple[float | None, str]:
+    """The price a trade would actually be struck at, right now.
+
+    Falls back to the record's spot only when the quote feed is down, and
+    says which one it used so the caller can see the difference."""
+    try:
+        from . import data as data_mod
+        q = data_mod.fetch_quote(symbol) or {}
+        last = q.get("last_price")
+        if last:
+            return float(last), "live"
+    except Exception:
+        pass
+    if fallback:
+        return float(fallback), "record"
+    return None, "none"
+
+
+def build(symbol: str, now: datetime | None = None,
+          cfg: dict | None = None) -> dict:
+    """The full ticket. Never raises; degrades to an explicit 'cannot trade'."""
+    now = now or datetime.now(ET)
+    symbol = (symbol or "^XSP").upper()
+    from . import settings as settings_mod
+    cfg = cfg or settings_mod.load().get("options", {})
+
+    t: dict = {"symbol": symbol, "generated_at": now.isoformat(timespec="seconds"),
+               "tradable": False, "reasons": []}
+
+    if not config.is_trading_day(now.date()):
+        t["market"] = "closed"
+        t["reasons"].append(
+            f"{now:%A %d %b} is not a trading day — the next session is the "
+            f"ticket's subject, not today")
+    elif now.hour * 60 + now.minute >= config.session_close_min(now.date()):
+        # past the bell there is no day trade left to make; saying "out by
+        # 16:00" at 16:30 would be a number with no action behind it
+        t["market"] = "after-hours"
+        t["reasons"].append(
+            "the session has closed — this ticket describes a trade that "
+            "cannot be entered today")
+
+    rec = _day_record(symbol, now)
+    consensus = _slot_consensus(symbol, now)
+    d = direction(symbol, rec, consensus, cfg, now)
+    t["direction"] = d
+
+    if not rec:
+        t["reasons"].extend(d["reasons"])
+        t["bid"] = bid(d["side"], None, None, cfg, None)
+        t["exit"] = exit_plan(d["side"], None, None, t["bid"], cfg, now)
+        return t
+
+    feats = rec.get("features") or {}
+    snap = rec.get("snapshot_at_analysis") or {}
+    rec_spot = feats.get("spot") or snap.get("spot")
+    sigma_pct = feats.get("horizon_sigma_pct") or snap.get("sigma_pct")
+    t["sigma_pct"] = sigma_pct
+    t["spot_as_of"] = rec.get("created_at")
+
+    # The strike you buy and the levels you exit at are a function of the
+    # price NOW, not the price when the model last spoke. Pricing a chain
+    # slice against a stale spot picks a strike that is no longer at the
+    # money, so the live quote leads and the record's spot is kept only to
+    # say how far the thesis has moved since it was made.
+    spot, spot_src = _live_spot(symbol, rec_spot)
+    t["spot"] = spot
+    t["spot_source"] = spot_src
+    t["record_spot"] = rec_spot
+    if rec_spot and spot and spot_src == "live":
+        drift = round((spot - rec_spot) / rec_spot * 100.0, 2)
+        t["spot_drift_pct"] = drift
+        if abs(drift) >= 0.5:
+            t["reasons"].append(
+                f"the model's price has moved {drift:+.2f}% since it spoke — "
+                f"re-run the analysis before acting on this ticket")
+
+    chain = None
+    try:
+        from . import data as data_mod
+        chain = data_mod.fetch_chain_slice(symbol, spot)
+    except Exception:
+        chain = None
+    t["chain"] = ({k: v for k, v in chain.items() if k != "rows"} if chain else None)
+
+    b = bid(d["side"], chain, spot, cfg, sigma_pct)
+    t["bid"] = b
+    t["exit"] = exit_plan(d["side"], spot, sigma_pct, b, cfg, now)
+
+    # --- can this actually be traded? --------------------------------------
+    if d["action"] != "SKIP":
+        t["reasons"].extend(d["reasons"])
+    if b["action"] != "quote":
+        t["reasons"].extend(b["reasons"])
+    if t["exit"].get("action") != "plan":
+        t["reasons"].extend(t["exit"]["reasons"])
+
+    if d["action"] != "SKIP" and b["action"] == "quote":
+        t["tradable"] = True
+        x = t["exit"]
+        # Does the move the model actually claims pay for the trade? The
+        # bar is the FRICTION it costs to be in and out, measured off this
+        # quote — not a percentage of the premium. Requiring a 1σ move to be
+        # worth more than the whole contract costs is a different question
+        # (it is the old verdict-layer gate) and it is unreachable for any
+        # horizon shorter than a week, which is why this system has never
+        # once produced a trade. The premium is the RISK, and the exit plan
+        # prices that separately as max_loss_x100.
+        friction = x.get("friction_x100")
+        rr = x.get("reward_risk")
+        t["edge_check"] = {
+            "gain_x100": round(ATM_DELTA * (sigma_pct / 100.0 * spot) * CONTRACT_MULT)
+            if sigma_pct else None,
+            "friction_x100": friction,
+            "reward_risk": rr,
+            "passes": bool(friction and (x.get("profit_x100") or 0) > 0
+                           and (rr or 0) >= 1.0),
+            "note": "the 1σ move must pay the round-trip friction and give at "
+                    "least 1:1 back-to-risk; max loss is the premium, stated "
+                    "on the ticket — nothing here is risk free",
+        }
+        if not t["edge_check"]["passes"]:
+            t["tradable"] = False
+            t["reasons"].append(
+                f"the 1σ move does not pay for itself: ~${friction}/ct of "
+                f"friction against a reward:risk of {rr}"
+                if rr is not None else
+                f"the 1σ move does not pay for itself: ~${friction}/ct of "
+                f"friction against the reward on offer")
+
+    return t
+
+
+def now_day(t: dict) -> str | None:
+    """The ticket's own calendar day, so 'out by' can say so only when it is
+    not today."""
+    ga = t.get("generated_at") or ""
+    return ga[:10] if len(ga) >= 10 else None
+
+
+def ticket_line(t: dict) -> str:
+    """The ticket as three plain-text lines, for Telegram and the console."""
+    d, b, x = t.get("direction") or {}, t.get("bid") or {}, t.get("exit") or {}
+    side = d.get("side") or "—"
+    glyph = {"CALL": "📈", "PUT": "📉"}.get(side, "⏸")
+    prob = f"P(up) {d['prob_up']:.2f}" if d.get("prob_up") is not None else "P(up) —"
+    head = f"{glyph} {t.get('symbol')} — {side}  ({prob}, {d.get('source') or 'no model'})"
+
+    if b.get("action") == "quote":
+        line2 = (f"   BID  work a limit at ${b['limit_x100']}/ct "
+                 f"(mid ${b['mid_x100']}, {b.get('spread_pct')}% spread) · "
+                 f"never above ${b['never_above_x100']} · "
+                 f"{b.get('expiry')} {b.get('strike')}{side[0]}")
+    else:
+        line2 = f"   BID  {b['reasons'][0] if b.get('reasons') else 'no quote'}"
+
+    if x.get("action") == "plan":
+        if x.get("limit_x100") is not None:
+            out_by = x["out_by"]
+            if x.get("out_by_date") and x["out_by_date"] != now_day(t):
+                out_by += f" {x['out_by_date'][5:]}"
+            line3 = (f"   EXIT SELL at ${x['tp_value_x100']}/ct when spot ≥ "
+                     f"{x['take_profit']} · CUT at ${x['cut_value_x100']}/ct when "
+                     f"spot ≤ {x['cut']} · OUT BY {out_by}")
+            line4 = (f"        win ${x['profit_x100']} / lose ${x['loss_x100']} "
+                     f"→ {x['reward_risk']}:1 · worst case −${x['max_loss_x100']}/ct "
+                     f"(premium ${x['limit_x100']} + ${x['friction_x100']} friction) "
+                     f"· breakeven {x['breakeven_move']} pts")
+        else:
+            # points are known, dollars are not — the contract is unpriced
+            line3 = (f"   EXIT at {x['take_profit']} · cut {x['cut']} · "
+                     f"out by {x['out_by']} (no contract quote, so no dollars)")
+            line4 = None
+    else:
+        line3 = f"   EXIT {x['reasons'][0] if x.get('reasons') else 'no plan'}"
+        line4 = None
+
+    out = [head, line2, line3]
+    if line4:
+        out.append(line4)
+    if not t.get("tradable"):
+        out.append("   ⚠️  NOT TRADEABLE — " +
+                   ("; ".join(t.get("reasons") or ["see above"]))[:180])
+    return "\n".join(out)

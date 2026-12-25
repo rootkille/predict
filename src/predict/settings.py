@@ -35,6 +35,13 @@ DEFAULTS = {
         "min_move_pct": 0.15,   # horizon sigma must clear this to trade
         "max_vix1d": 30.0,      # buy veto above this 1-day IV
         "cost_pct": 20.0,       # round-trip friction allowance, % of premium
+        # YOUR broker's round-trip commission, in CENTS per contract. The old
+        # cost model guessed friction as a flat % of premium, which is wrong
+        # in both directions; the trade ticket now MEASURES the spread off the
+        # live chain, so commission is the one part it cannot know. Set 0 if
+        # you pay none — at a $1.65 premium, $1.30 of commission is most of
+        # the money at risk, and guessing it wrong hides real trades.
+        "commission_rt_x100": 130.0,
     },
 }
 
@@ -47,7 +54,8 @@ WRITABLE = {
     "predict": {"default_horizon": str},
     "options": {"enabled": bool, "call_min_prob": float, "put_max_prob": float,
                 "flip_margin": float,
-                "min_move_pct": float, "max_vix1d": float, "cost_pct": float},
+                "min_move_pct": float, "max_vix1d": float, "cost_pct": float,
+                "commission_rt_x100": float},
 }
 
 

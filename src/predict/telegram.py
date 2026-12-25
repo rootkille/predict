@@ -172,6 +172,17 @@ def fmt_prediction(rec: dict, stats: dict | None = None) -> str:
     # follows it. A SKIP line carries the gates + the price of overriding —
     # never a "lean SIDE" to override WITH.
     lines = [head]
+    # On the DAY analysis the ticket IS the message's headline: direction →
+    # bid → exit, before any of the analyst context. On an intraday slot it
+    # is not — a 30-minute call is a timing aid, not a trade plan, and
+    # printing a full ticket under every slot would train the trader to
+    # ignore it.
+    if _is_day_horizon(rec):
+        try:
+            from . import ticket as ticket_mod
+            lines.append(fmt_ticket(ticket_mod.build(rec.get("symbol") or "")))
+        except Exception:
+            pass  # the ticket is an addition; the prediction still goes out
     try:
         from . import options as options_mod
         v = options_mod.verdict_line(rec)
@@ -274,6 +285,141 @@ def fmt_prediction(rec: dict, stats: dict | None = None) -> str:
     if rl:
         lines.append(_esc(rl))
     return "\n".join(lines)
+
+
+def _is_day_horizon(rec: dict) -> bool:
+    """Does this record describe the DAY rather than a 30-minute slot?
+
+    Keyed off the horizon's own target time, not its label string: the label
+    is free text the model can reword, while target_et is computed."""
+    hz = rec.get("horizon") or {}
+    tgt = hz.get("target_et")
+    if not tgt:
+        return False
+    try:
+        t = datetime.fromisoformat(tgt)
+    except (TypeError, ValueError):
+        return False
+    from . import config as config_mod
+    d = t.date()
+    if not config_mod.is_trading_day(d):
+        return False
+    cm = config_mod.session_close_min(d)
+    # the target IS the closing bell — not "close-ish", not "long". A 15:30
+    # record two hours before the bell is a slot call, and printing a full
+    # ticket under it would teach the trader to skim past the real one.
+    if t.hour * 60 + t.minute != cm:
+        return False
+    # ...and the record has to actually SPAN the day. A 30-minute slot fired
+    # at 15:33 is clamped to the same bell, so the bell alone is not enough;
+    # the elapsed trading minutes say how much day is being described.
+    try:
+        if float(hz.get("trading_minutes_ahead") or 0) < 120:
+            return False
+    except (TypeError, ValueError):
+        return False
+    # and it has to be about TODAY. An evening "tomorrow's close" run aims at
+    # the same bell on a different date and is not today's ticket.
+    try:
+        created = datetime.fromisoformat(rec.get("created_at") or "")
+    except (TypeError, ValueError):
+        return False
+    return created.date() == d
+
+
+def fmt_ticket(t: dict) -> str:
+    """The DAY ticket as its own Telegram message: direction, the number to
+    bid, when to sell — the three questions in the order they are asked.
+
+    Every figure is escaped and every missing figure is a word, never a
+    placeholder: in a trading alert an empty field reads as a zero."""
+    from . import ticket as ticket_mod
+
+    d = t.get("direction") or {}
+    b = t.get("bid") or {}
+    x = t.get("exit") or {}
+    side = d.get("side")
+    glyph = {"CALL": "📈", "PUT": "📉"}.get(side or "", "⏸")
+    tradable = bool(t.get("tradable"))
+
+    prob = (f"P(up) <b>{d['prob_up']:.0%}</b>" if d.get("prob_up") is not None
+            else "P(up) <i>unknown</i>")
+    head = (f"{glyph} <b>DAY TICKET · {_esc(t.get('symbol'))}</b> — "
+            f"<b>{_esc(side or 'NO DIRECTION')}</b> · {prob}")
+    if d.get("source"):
+        head += f" <i>({ _esc(d['source'])})</i>"
+    lines = [head]
+
+    # 1 — why this side
+    slots = d.get("slots") or {}
+    why = []
+    if slots.get("done"):
+        why.append(f"{slots['done']} slot{'s' if slots['done'] != 1 else ''} "
+                   f"done ({slots.get('up', 0)}↑/{slots.get('down', 0)}↓)")
+    if d.get("expected_move_pct") is not None:
+        why.append(f"1σ {d['expected_move_pct']:.2f}%")
+    if d.get("vix1d") is not None:
+        why.append(f"VIX1D {d['vix1d']:.0f}%")
+    if why:
+        lines.append("　<i>" + " · ".join(_esc(w) for w in why) + "</i>")
+    for r in (d.get("reasons") or [])[:2]:
+        lines.append("　⚠️ " + _esc(r))
+
+    # 2 — the number to bid
+    if b.get("action") == "quote":
+        lines.append(
+            f"💵 <b>BID</b> work a limit at <b>${b['limit_x100'] / 100:.2f}</b>"
+            f"/ct — mid ${b['mid_x100'] / 100:.2f}, spread {b.get('spread_pct')}% "
+            f"<i>(never above ${b['never_above_x100'] / 100:.2f})</i>")
+        lines.append(f"　{_esc(b.get('expiry'))} <b>{_esc(b.get('strike'))}"
+                     f"{(side or 'C')[0]}</b> · quoted {_esc(_hhmm(b.get('quoted_at')))}")
+    else:
+        lines.append("💵 <b>BID</b> " +
+                     _esc((b.get("reasons") or ["no quote"])[0]))
+
+    # 3 — when to sell
+    if x.get("action") == "plan" and x.get("limit_x100") is not None:
+        out_by = _esc(x["out_by"])
+        if x.get("out_by_date") and x["out_by_date"] != ticket_mod.now_day(t):
+            out_by += f" {_esc(x['out_by_date'][5:])}"
+        lines.append(
+            f"🔔 <b>SELL</b> at <b>${x['tp_value_x100'] / 100:.2f}</b>/ct when "
+            f"spot ≥ {_esc(x['take_profit'])} · <b>CUT</b> at "
+            f"${x['cut_value_x100'] / 100:.2f} when spot ≤ {_esc(x['cut'])} · "
+            f"OUT BY {out_by}")
+        lines.append(
+            f"　win <b>${x['profit_x100'] / 100:.2f}</b> / lose "
+            f"${x['loss_x100'] / 100:.2f} ({_esc(x['reward_risk'])}:1) · "
+            f"breakeven {_esc(x['breakeven_move'])} pts")
+        lines.append(
+            f"　<i>worst case −${x['max_loss_x100'] / 100:.2f}/ct "
+            f"(premium + ${x['friction_x100'] / 100:.2f} friction) — "
+            f"not risk free</i>")
+    elif x.get("action") == "plan":
+        lines.append(f"🔔 <b>EXIT</b> at {_esc(x['take_profit'])} · cut "
+                     f"{_esc(x['cut'])} · out by {_esc(x['out_by'])} "
+                     f"<i>(no contract quote — index points only)</i>")
+    else:
+        lines.append("🔔 <b>EXIT</b> " +
+                     _esc((x.get("reasons") or ["no plan"])[0]))
+
+    if not tradable:
+        lines.append("🚫 <b>NOT TRADEABLE</b> — " +
+                     _esc("; ".join(t.get("reasons") or [])[:220]))
+    return "\n".join(lines)
+
+
+def _hhmm(iso) -> str:
+    """'2026-12-23T18:00:00+00:00' → '13:00 ET'. Empty string on anything
+    else — a stale quote's timestamp is worth less than no timestamp."""
+    try:
+        from datetime import datetime as _dt
+        d = _dt.fromisoformat(str(iso))
+        if d.tzinfo is not None:
+            d = d.astimezone(ET).replace(tzinfo=None)
+        return d.strftime("%H:%M ET")
+    except Exception:
+        return ""
 
 
 def notify_prediction(record: dict, file_path) -> None:

@@ -1,0 +1,471 @@
+"""The day ticket: direction → bid → exit.
+
+These tests are about the numbers being right and about the ticket refusing
+to invent numbers. A trading ticket that silently substitutes a guess for a
+missing quote is worse than no ticket, so most of what is checked here is
+what the ticket does NOT say.
+"""
+from __future__ import annotations
+
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from predict import ticket
+
+ET = ZoneInfo("America/New_York")
+
+CFG = {"enabled": True, "call_min_prob": 0.60, "put_max_prob": 0.40,
+       "flip_margin": 0.10, "min_move_pct": 0.15, "max_vix1d": 30.0,
+       "cost_pct": 20.0, "commission_rt_x100": 0.0}
+
+# A trading Wednesday, mid-session, with the session's 1σ already known.
+NOON = datetime(2026, 12, 23, 13, 0, tzinfo=ET)
+
+
+def rec(prob_up=0.80, sigma_pct=0.50, spot=740.0, day="2026-12-23"):
+    return {
+        "symbol": "^XSP",
+        "created_at": f"{day}T11:00:00",
+        "horizon": {"label": "close", "target_et": f"{day}T16:00:00"},
+        "snapshot_at_analysis": {"spot": spot, "sigma_pct": sigma_pct},
+        "features": {"spot": spot, "horizon_sigma_pct": sigma_pct,
+                     "vol_proxies": {"^VIX1D": 12.0}},
+        "prediction": {"prob_up": prob_up, "prob_up_raw": prob_up,
+                       "confidence": "medium"},
+    }
+
+
+CHAIN = {"symbol": "^XSP", "expiry": "2026-12-28", "fetched_at": "2026-12-23T18:00:00+00:00",
+         "source": "yahoo-chain", "rows": [
+             {"strike": 739.0, "side": "call", "bid": 6.00, "ask": 6.40, "volume": 10},
+             {"strike": 740.0, "side": "call", "bid": 5.00, "ask": 5.40, "volume": 10},
+             {"strike": 741.0, "side": "call", "bid": 4.20, "ask": 4.60, "volume": 10},
+             {"strike": 739.0, "side": "put", "bid": 3.90, "ask": 4.10, "volume": 10},
+             {"strike": 740.0, "side": "put", "bid": 4.60, "ask": 5.00, "volume": 10},
+         ]}
+
+
+# ---------------------------------------------------------------- direction
+
+def test_a_high_prob_day_becomes_a_call():
+    d = ticket.direction("^XSP", rec(0.80), {"done": 0}, CFG, NOON)
+    assert d["action"] == "CALL" and d["side"] == "CALL"
+    assert d["prob_up"] == 0.80
+    assert d["reasons"] == []
+
+
+def test_a_low_prob_day_becomes_a_put():
+    d = ticket.direction("^XSP", rec(0.20), {"done": 0}, CFG, NOON)
+    assert d["action"] == "PUT" and d["side"] == "PUT"
+
+
+def test_the_coin_flip_band_is_not_a_direction():
+    d = ticket.direction("^XSP", rec(0.52), {"done": 0}, CFG, NOON)
+    assert d["action"] == "SKIP" and d["side"] is None
+    assert any("coin-flip" in r for r in d["reasons"])
+
+
+def test_no_day_record_says_so_instead_of_guessing():
+    d = ticket.direction("^XSP", None, {"done": 0}, CFG, NOON)
+    assert d["action"] == "SKIP" and d["prob_up"] is None
+    assert any("day-horizon" in r for r in d["reasons"])
+
+
+def test_disabled_options_produce_no_direction():
+    cfg = dict(CFG, enabled=False)
+    d = ticket.direction("^XSP", rec(0.90), {"done": 0}, cfg, NOON)
+    assert d["action"] == "SKIP"
+    assert d["reasons"] == ["options layer disabled in settings"]
+
+
+def test_a_day_thesis_the_tape_contradicts_is_demoted():
+    """The slots are evidence, not signal — but a clear majority against the
+    lean means the day thesis is being contradicted, and that is a SKIP."""
+    cons = {"done": 4, "up": 1, "down": 3, "flat": 0, "calls": [], "as_of": "12:30"}
+    d = ticket.direction("^XSP", rec(0.80), cons, CFG, NOON)
+    assert d["action"] == "SKIP"
+    assert any("DOWN against a CALL lean" in r for r in d["reasons"])
+
+
+def test_an_agreeing_tape_does_not_block_the_call():
+    cons = {"done": 4, "up": 3, "down": 1, "flat": 0, "calls": [], "as_of": "12:30"}
+    d = ticket.direction("^XSP", rec(0.80), cons, CFG, NOON)
+    assert d["action"] == "CALL"
+
+
+def test_a_model_that_is_wrong_every_slot_is_not_believed():
+    cons = {"done": 3, "up": 0, "down": 0, "flat": 3,
+            "calls": [{"hit": False}, {"hit": False}, {"hit": False}],
+            "as_of": "12:30"}
+    d = ticket.direction("^XSP", rec(0.80), cons, CFG, NOON)
+    assert d["action"] == "SKIP"
+    assert any("been wrong" in r for r in d["reasons"])
+
+
+def test_a_move_too_small_to_trade_is_rejected():
+    d = ticket.direction("^XSP", rec(0.80, sigma_pct=0.05), {"done": 0}, CFG, NOON)
+    assert d["action"] == "SKIP"
+    assert any("floor" in r for r in d["reasons"])
+
+
+def test_a_volatility_veto_is_respected():
+    r = rec(0.80)
+    r["features"]["vol_proxies"]["^VIX1D"] = 45.0
+    d = ticket.direction("^XSP", r, {"done": 0}, CFG, NOON)
+    assert d["action"] == "SKIP"
+    assert any("veto" in r for r in d["reasons"])
+
+
+# ---------------------------------------------------------------------- bid
+
+def test_the_bid_is_the_chain_mid_not_a_model_number():
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    assert b["action"] == "quote"
+    assert b["bid_x100"] == 500 and b["ask_x100"] == 540
+    assert b["mid_x100"] == 520
+    # work the mid; never cross to the ask on a trade thinner than the spread
+    assert b["limit_x100"] == 520
+    assert b["never_above_x100"] == 540
+    assert b["walk_up_x100"] == 20
+    assert b["expiry"] == "2026-12-28" and b["strike"] == 740.0
+
+
+def test_no_chain_means_no_bid_rather_than_a_model_price():
+    b = ticket.bid("CALL", None, 740.0, CFG, 0.50)
+    assert b["action"] == "no-quote"
+    assert any("blind" in r for r in b["reasons"])
+    assert "limit_x100" not in b
+
+
+def test_the_nearest_strike_is_used_when_the_round_one_is_not_quoted():
+    """XSP quotes 1-wide, SPX 5-wide. A ticket that only matches an exact
+    strike would refuse every SPX ticket in existence."""
+    chain = {"expiry": "x", "rows": [
+        {"strike": 740.0, "side": "call", "bid": 5.0, "ask": 5.4},
+        {"strike": 745.0, "side": "call", "bid": 3.0, "ask": 3.4},
+    ]}
+    b = ticket.bid("CALL", chain, 742.4, CFG, 0.5)
+    assert b["action"] == "quote" and b["strike"] == 740.0
+    chain["rows"].append({"strike": 742.0, "side": "call", "bid": 4.0, "ask": 4.4})
+    assert ticket.bid("CALL", chain, 742.4, CFG, 0.5)["strike"] == 742.0
+
+
+def test_a_one_sided_quote_is_not_tradeable():
+    chain = {"expiry": "x", "rows": [
+        {"strike": 740.0, "side": "call", "bid": 5.0, "ask": None}]}
+    b = ticket.bid("CALL", chain, 740.0, CFG, 0.5)
+    assert b["action"] == "no-quote"
+    assert any("one-sided" in r for r in b["reasons"])
+
+
+def test_the_put_side_reads_puts_not_calls():
+    b = ticket.bid("PUT", CHAIN, 740.0, CFG, 0.50)
+    assert b["action"] == "quote"
+    assert b["bid_x100"] == 460 and b["ask_x100"] == 500
+
+
+def test_no_direction_means_nothing_to_bid():
+    assert ticket.bid(None, CHAIN, 740.0, CFG, 0.5)["action"] == "no-quote"
+
+
+# --------------------------------------------------------------------- exit
+
+def test_the_exit_levels_are_the_sigma_levels_in_both_units():
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    x = ticket.exit_plan("CALL", 740.0, 0.50, b, CFG, NOON)
+    assert x["action"] == "plan"
+    assert x["sigma_pts"] == pytest.approx(3.70, abs=0.01)
+    assert x["take_profit"] == pytest.approx(743.70, abs=0.01)
+    assert x["cut"] == pytest.approx(738.52, abs=0.01)
+    # and in dollars, because an account does not think in index points
+    assert x["tp_value_x100"] > x["limit_x100"] > x["cut_value_x100"]
+
+
+def test_a_put_exits_downwards():
+    b = ticket.bid("PUT", CHAIN, 740.0, CFG, 0.50)
+    x = ticket.exit_plan("PUT", 740.0, 0.50, b, CFG, NOON)
+    assert x["take_profit"] < 740.0 < x["cut"]
+
+
+def test_the_time_stop_is_the_session_close():
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    x = ticket.exit_plan("CALL", 740.0, 0.50, b, CFG, NOON)
+    assert x["out_by"] == "16:00" and x["out_by_date"] == "2026-12-23"
+
+
+def test_after_the_bell_the_time_stop_rolls_to_the_next_session():
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    late = datetime(2026, 12, 23, 16, 30, tzinfo=ET)
+    x = ticket.exit_plan("CALL", 740.0, 0.50, b, CFG, late)
+    assert x["out_by_date"] == "2026-12-24"
+
+
+def test_a_half_day_closes_at_the_early_bell():
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    half = datetime(2026, 11, 27, 10, 0, tzinfo=ET)   # day after Thanksgiving
+    x = ticket.exit_plan("CALL", 740.0, 0.50, b, CFG, half)
+    assert x["out_by"] == "13:00"
+
+
+def test_no_sigma_means_no_invented_levels():
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    x = ticket.exit_plan("CALL", 740.0, None, b, CFG, NOON)
+    assert x["action"] == "none"
+    assert any("invented" in r for r in x["reasons"])
+
+
+def test_the_worst_case_is_the_premium_plus_friction():
+    """Not the cut level. A gap through the stop loses the whole contract,
+    and a ticket that only prices the cut is lying about the risk."""
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    x = ticket.exit_plan("CALL", 740.0, 0.50, b, CFG, NOON)
+    assert x["max_loss_x100"] == x["limit_x100"] + x["friction_x100"]
+    assert x["max_loss_x100"] > x["loss_x100"]
+
+
+def test_friction_is_the_measured_spread_plus_the_configured_commission():
+    cfg = dict(CFG, commission_rt_x100=130.0)
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    x = ticket.exit_plan("CALL", 740.0, 0.50, b, cfg, NOON)
+    assert x["friction_x100"] == 40 + 130      # 40c spread + $1.30 commission
+
+    zero = dict(cfg, commission_rt_x100=0.0)
+    x2 = ticket.exit_plan("CALL", 740.0, 0.50, b, zero, NOON)
+    assert x2["friction_x100"] == 40
+
+
+def test_breakeven_is_the_friction_in_index_points():
+    cfg = dict(CFG, commission_rt_x100=0.0)
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    x = ticket.exit_plan("CALL", 740.0, 0.50, b, cfg, NOON)
+    # 40c of spread at 0.5 delta x 100 = 0.8 index points to get back to level
+    assert x["breakeven_move"] == pytest.approx(0.8, abs=0.01)
+
+
+# ------------------------------------------------------------------ assemble
+
+def test_build_never_raises_on_an_empty_world(monkeypatch, tmp_path):
+    from predict import config
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(ticket, "_live_spot", lambda s, f: (None, "none"))
+    t = ticket.build("^XSP", NOON, cfg=CFG)
+    assert t["tradable"] is False
+    assert t["direction"]["action"] == "SKIP"
+    assert t["bid"]["action"] == "no-quote"
+    assert t["reasons"]
+
+
+def test_a_holiday_ticket_says_the_market_is_closed(monkeypatch, tmp_path):
+    from predict import config
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    t = ticket.build("^XSP", datetime(2026, 12, 25, 10, 0, tzinfo=ET), cfg=CFG)
+    assert t["market"] == "closed"
+    assert any("not a trading day" in r for r in t["reasons"])
+
+
+def test_after_the_close_the_ticket_says_it_cannot_be_entered(monkeypatch, tmp_path):
+    from predict import config
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    t = ticket.build("^XSP", datetime(2026, 12, 23, 16, 30, tzinfo=ET), cfg=CFG)
+    assert t["market"] == "after-hours"
+    assert any("cannot be entered" in r for r in t["reasons"])
+
+
+def test_a_stale_model_price_blocks_the_ticket(monkeypatch, tmp_path):
+    """The chain is fetched at the LIVE price. If the model last spoke at a
+    price that has since moved, the ticket says so rather than trading the
+    old thesis at the new price."""
+    from predict import config
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    (tmp_path / "^XSP_20261223_110000.json").write_text(
+        __import__("json").dumps(rec(0.80, 0.50, spot=700.0)))
+    monkeypatch.setattr(ticket, "_live_spot", lambda s, f: (740.0, "live"))
+    monkeypatch.setattr(ticket, "_slot_consensus", lambda s, n: {"done": 0})
+    t = ticket.build("^XSP", NOON, cfg=CFG)
+    assert t["spot_drift_pct"] == pytest.approx(5.71, abs=0.02)
+    assert any("re-run the analysis" in r for r in t["reasons"])
+
+
+def test_the_edge_gate_asks_the_right_question(monkeypatch, tmp_path):
+    """The old gate demanded the 1σ move be worth more than the WHOLE
+    contract — unreachable at any horizon under a week, which is why this
+    system has never once fired. The question is whether the move pays the
+    friction, not whether it pays the premium."""
+    from predict import config
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    (tmp_path / "^XSP_20261223_110000.json").write_text(
+        __import__("json").dumps(rec(0.80, 0.50, spot=740.0)))
+    monkeypatch.setattr(ticket, "_live_spot", lambda s, f: (740.0, "live"))
+    monkeypatch.setattr(ticket, "_slot_consensus", lambda s, n: {"done": 0})
+
+    import predict.data as data_mod
+    monkeypatch.setattr(data_mod, "fetch_chain_slice", lambda *a, **k: CHAIN)
+
+    cfg = dict(CFG, commission_rt_x100=0.0)
+    t = ticket.build("^XSP", NOON, cfg=cfg)
+    assert t["tradable"] is True
+    assert t["edge_check"]["passes"] is True
+    # 1σ = 3.70 pts x 0.5 delta x 100 = $185 of move against $40 of spread
+    assert t["edge_check"]["gain_x100"] == 185
+    assert t["edge_check"]["friction_x100"] == 40
+
+    # with a commission that eats the move, the same ticket is not tradeable
+    t2 = ticket.build("^XSP", NOON, cfg=dict(cfg, commission_rt_x100=400.0))
+    assert t2["tradable"] is False
+    assert any("does not pay for itself" in r for r in t2["reasons"])
+
+
+def test_a_ticket_with_no_chain_is_never_marked_tradable(monkeypatch, tmp_path):
+    from predict import config
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    (tmp_path / "^XSP_20261223_110000.json").write_text(
+        __import__("json").dumps(rec(0.80, 0.50, spot=740.0)))
+    monkeypatch.setattr(ticket, "_live_spot", lambda s, f: (740.0, "live"))
+    monkeypatch.setattr(ticket, "_slot_consensus", lambda s, n: {"done": 0})
+    import predict.data as data_mod
+    monkeypatch.setattr(data_mod, "fetch_chain_slice", lambda *a, **k: None)
+    t = ticket.build("^XSP", NOON, cfg=CFG)
+    assert t["tradable"] is False
+    assert t["direction"]["action"] == "CALL"   # the thesis still stands
+
+
+# ------------------------------------------------------------------ rendering
+
+def test_the_ticket_line_never_prints_a_missing_number():
+    """`$None` in a trading alert is the failure mode that loses money — the
+    trader reads a placeholder as a price."""
+    from predict import config
+    import json as _json
+    import pathlib
+    tmp = pathlib.Path("/tmp/_ticket_render_test")
+    tmp.mkdir(exist_ok=True)
+    old = config.DATA_DIR
+    config.DATA_DIR = tmp
+    try:
+        (tmp / "^XSP_20261223_110000.json").write_text(
+            _json.dumps(rec(0.80, 0.50, spot=740.0)))
+        _live = ticket._live_spot
+        _cons = ticket._slot_consensus
+        ticket._live_spot = lambda s, f: (740.0, "live")
+        ticket._slot_consensus = lambda s, n: {"done": 0}
+        try:
+            import predict.data as data_mod
+            _chain = data_mod.fetch_chain_slice
+            data_mod.fetch_chain_slice = lambda *a, **k: None
+            try:
+                line = ticket.ticket_line(ticket.build("^XSP", NOON, cfg=CFG))
+            finally:
+                data_mod.fetch_chain_slice = _chain
+        finally:
+            ticket._live_spot = _live
+            ticket._slot_consensus = _cons
+    finally:
+        config.DATA_DIR = old
+    assert "None" not in line
+    assert "no live chain quote" in line
+
+
+def test_a_priced_ticket_renders_the_dollars():
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    x = ticket.exit_plan("CALL", 740.0, 0.50, b, CFG, NOON)
+    t = {"symbol": "^XSP", "generated_at": "2026-12-23T13:00:00",
+         "direction": {"side": "CALL", "prob_up": 0.8, "source": "day-horizon"},
+         "bid": b, "exit": x, "tradable": True, "reasons": []}
+    line = ticket.ticket_line(t)
+    assert "CALL" in line and "P(up) 0.80" in line
+    assert "$5" in line and "OUT BY 16:00" in line
+    assert "worst case" in line
+    assert "None" not in line
+
+# ------------------------------------------------------- telegram rendering
+
+def _priced_ticket():
+    from predict import ticket as tk
+    b = tk.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    x = tk.exit_plan("CALL", 740.0, 0.50, b, CFG, NOON)
+    return {"symbol": "^XSP", "generated_at": "2026-12-23T13:00:00",
+            "tradable": True, "reasons": [],
+            "direction": {"side": "CALL", "prob_up": 0.80,
+                          "source": "day-horizon prediction", "slots": {}},
+            "bid": b, "exit": x}
+
+
+def test_the_telegram_ticket_names_the_three_answers():
+    from predict import telegram
+    m = telegram.fmt_ticket(_priced_ticket())
+    assert "DAY TICKET" in m and "CALL" in m
+    assert "BID" in m and "SELL" in m          # the bid, then the exit
+    assert m.index("BID") < m.index("SELL")    # in the trader's order
+
+
+def test_the_telegram_ticket_states_the_worst_case_and_says_it_is_not_risk_free():
+    from predict import telegram
+    m = telegram.fmt_ticket(_priced_ticket())
+    assert "worst case" in m and "not risk free" in m
+
+
+def test_an_unpriceable_ticket_renders_words_not_placeholders():
+    from predict import telegram
+    t = _priced_ticket()
+    t["tradable"] = False
+    t["reasons"] = ["the chain is down"]
+    t["bid"] = {"action": "no-quote", "reasons": ["no live chain quote"]}
+    t["exit"] = {"action": "plan", "reasons": [], "take_profit": 743.7,
+                 "cut": 738.5, "out_by": "16:00"}
+    m = telegram.fmt_ticket(t)
+    assert "None" not in m and "$0.00" not in m
+    assert "no live chain quote" in m
+    assert "NOT TRADEABLE" in m
+
+
+def test_a_html_metacharacter_in_the_reason_cannot_break_the_message():
+    """Telegram renders in HTML mode and rejects a malformed entity, which
+    drops the WHOLE message — one bad LLM string would silence the alert."""
+    from predict import telegram
+    t = _priced_ticket()
+    t["tradable"] = False
+    t["reasons"] = ["<script>alert(1)</script> & <b>x</b>"]
+    m = telegram.fmt_ticket(t)
+    assert "<script>" not in m
+    assert "&lt;script&gt;" in m
+    assert "&amp;" in m
+
+
+def test_the_quote_timestamp_is_shown_in_new_york():
+    from predict import telegram
+    m = telegram.fmt_ticket(_priced_ticket())
+    assert "quoted 13:00 ET" in m     # 18:00 UTC == 13:00 EST
+
+
+# ------------------------------------------------------ which records qualify
+
+def test_only_a_record_aimed_at_the_close_is_a_day_ticket():
+    from predict import telegram
+
+    def mk(label, target, mins, created=None):
+        created = created or f"{target[:10]}T13:00:00"
+        return {"horizon": {"label": label, "target_et": target,
+                            "trading_minutes_ahead": mins},
+                "created_at": created}
+
+    assert telegram._is_day_horizon(
+        mk("today's close (16:00 ET)", "2026-12-23T16:00:00", 180.0))
+    # a 30-min slot clamped to the bell is still a 30-min slot
+    assert not telegram._is_day_horizon(
+        mk("in 30 min (clamped to 16:00 close)", "2026-12-23T16:00:00", 27.0))
+    # a slot two hours out is not the day
+    assert not telegram._is_day_horizon(
+        mk("15:30 ET", "2026-12-23T15:30:00", 122.9))
+    # an evening run aimed at tomorrow is not today's ticket
+    assert not telegram._is_day_horizon(
+        mk("tomorrow's close", "2026-12-24T16:00:00", 210.0))
+    # a half day's bell is 13:00, not 16:00
+    assert telegram._is_day_horizon(
+        mk("today's close (13:00 ET)", "2026-11-27T13:00:00", 180.0))
+    assert not telegram._is_day_horizon(
+        mk("today's close (13:00 ET)", "2026-11-27T16:00:00", 180.0))
+    # garbage degrades to "not a day ticket", never to a crash
+    for bad in ({}, {"horizon": {}}, {"horizon": {"target_et": "banana"}}):
+        assert not telegram._is_day_horizon(bad)
