@@ -2,7 +2,12 @@
 
 Run AFTER (a) messaging the bot /start in DM and (b) adding the bot as
 channel admin. Prints every chat the bot can see so the IDs can be saved
-into .env. Consumes pending updates — run once, note the IDs.
+into .env.
+
+WARNING: getUpdates CONFIRMS and removes every pending update. The live app's
+fill poller (fills.poll_fills) reads those same updates, so running this while
+it is up silently drops any fill that arrived in the meantime. Stop the app
+first, or accept that unprocessed fills are gone.
 """
 import json
 import sys
@@ -17,8 +22,21 @@ if not token:
 
 url = (f"https://api.telegram.org/bot{token}/getUpdates"
        "?allowed_updates=%5B%22message%22%2C%22my_chat_member%22%2C%22channel_post%22%5D")
-with urllib.request.urlopen(url, timeout=15) as r:
-    data = json.loads(r.read())
+
+
+def _redact(text: str) -> str:
+    """The token is IN the URL, so an unhandled urllib error would print it to
+    the console and into any log the script is redirected to."""
+    return text.replace(token, "<bot-token>") if token else text
+
+
+try:
+    with urllib.request.urlopen(url, timeout=15) as r:
+        data = json.loads(r.read())
+except Exception as e:
+    # urllib's HTTPError repr carries the full request URL, token included
+    print(f"getUpdates failed: {_redact(str(e))}")
+    sys.exit(1)
 
 updates = data.get("result", [])
 if not updates:

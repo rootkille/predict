@@ -305,10 +305,10 @@ def lookup_message_id(symbol: str, target_et: str) -> tuple[int | None, str | No
     """Find the stored record for (symbol, target_et).
 
     Returns (telegram_message_id, telegram_chat_id) — either may be None."""
+    from . import scoring
     try:
         for fp in sorted(config.DATA_DIR.glob("*.json"), reverse=True):
-            if fp.name in ("scorecard.json", "adaptive_state.json", "settings.json",
-                           "watchlist.json", "paper_positions.json", "tuning_state.json"):
+            if scoring.is_state_file(fp.name):
                 continue
             try:
                 rec = json.loads(fp.read_text())

@@ -235,11 +235,11 @@ def api_analyze(req: AnalyzeRequest):
 
 @app.get("/api/history")
 def api_history(symbol: str | None = None, limit: int = 20):
+    from . import scoring
     files = sorted(config.DATA_DIR.glob("*.json"), reverse=True)[: limit * 3]
     out = []
     for f in files:
-        if f.name in ("scorecard.json", "adaptive_state.json", "settings.json",
-                      "watchlist.json", "paper_positions.json", "tuning_state.json"):
+        if scoring.is_state_file(f.name):
             continue
         try:
             r = json.loads(f.read_text())
@@ -284,12 +284,10 @@ def api_replay(symbol: str | None = None, fingerprint: str | None = None,
     pipeline drift (a new event gate / U-factor would trade this old tape
     differently) instead of hiding it. Locate a record by snapshot
     fingerprint, or by the newest record for a symbol."""
-    from . import replay as replay_mod
-    skip = ("scorecard.json", "adaptive_state.json", "settings.json",
-            "watchlist.json", "paper_positions.json", "tuning_state.json")
+    from . import replay as replay_mod, scoring
     files = sorted(config.DATA_DIR.glob("*.json"), reverse=True)[: limit * 3]
     for f in files:
-        if f.name in skip:
+        if scoring.is_state_file(f.name):
             continue
         try:
             r = json.loads(f.read_text())
@@ -603,9 +601,9 @@ def api_live(symbol: str):
 
 
 def _latest_record(symbol: str):
+    from . import scoring
     for f in sorted(config.DATA_DIR.glob("*.json"), reverse=True):
-        if f.name in ("scorecard.json", "adaptive_state.json", "settings.json",
-                      "watchlist.json", "paper_positions.json", "tuning_state.json"):
+        if scoring.is_state_file(f.name):
             continue
         try:
             r = json.loads(f.read_text())

@@ -13,7 +13,7 @@ from __future__ import annotations
 import copy
 import json
 
-from . import config
+from . import atomicio, config
 
 SETTINGS_FILE = config._ROOT / "settings.json"
 
@@ -67,26 +67,19 @@ def _coerce(v, typ):
     return v
 
 
-def load() -> dict:
-    """Current settings (defaults merged with the file). Never raises."""
-    st = copy.deepcopy(DEFAULTS)
-    try:
-        raw = json.loads(SETTINGS_FILE.read_text())
-        if isinstance(raw, dict):
-            for section, keys in WRITABLE.items():
-                sec = raw.get(section)
-                if isinstance(sec, dict):
-                    for k, typ in keys.items():
-                        if k in sec and _type_ok(sec[k], typ):
-                            st[section][k] = _coerce(sec[k], typ)
-    except Exception:
-        pass
+def _merge(st: dict, raw) -> dict:
+    """Overlay the whitelisted, type-checked keys of `raw` onto `st`."""
+    if isinstance(raw, dict):
+        for section, keys in WRITABLE.items():
+            sec = raw.get(section)
+            if isinstance(sec, dict):
+                for k, typ in keys.items():
+                    if k in sec and _type_ok(sec[k], typ):
+                        st[section][k] = _coerce(sec[k], typ)
     return st
 
 
-def save(patch: dict) -> dict:
-    """Apply a whitelisted partial patch, persist, return the full state."""
-    cur = load()
+def _apply_patch(cur: dict, patch) -> dict:
     if isinstance(patch, dict):
         for section, keys in WRITABLE.items():
             sec = patch.get(section)
@@ -95,8 +88,31 @@ def save(patch: dict) -> dict:
             for k, typ in keys.items():
                 if k in sec and _type_ok(sec[k], typ):
                     cur[section][k] = _coerce(sec[k], typ)
-    SETTINGS_FILE.write_text(json.dumps(cur, indent=2))
     return cur
+
+
+def load() -> dict:
+    """Current settings (defaults merged with the file). Never raises.
+
+    Reads need no lock: writes are atomic renames, so a reader sees either
+    the whole old file or the whole new one. A file that will not parse is
+    quarantined rather than quietly ignored — otherwise the app runs on
+    defaults forever while the file still looks present and correct."""
+    raw = atomicio.read_json_or_default(SETTINGS_FILE, {})
+    return _merge(copy.deepcopy(DEFAULTS), raw)
+
+
+def save(patch: dict) -> dict:
+    """Apply a whitelisted partial patch, persist, return the full state.
+
+    One locked read-modify-write: two concurrent PATCH requests used to each
+    write the full file from their own older read, so the second silently
+    dropped the first's change."""
+
+    def _apply(raw) -> dict:
+        return _apply_patch(_merge(copy.deepcopy(DEFAULTS), raw), patch)
+
+    return atomicio.update_json(SETTINGS_FILE, _apply, {})
 
 
 def public_view() -> dict:

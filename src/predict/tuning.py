@@ -36,7 +36,7 @@ from datetime import datetime
 
 from zoneinfo import ZoneInfo
 
-from . import config
+from . import atomicio, config
 
 ET = ZoneInfo("America/New_York")
 STATE = config.DATA_DIR / "tuning_state.json"
@@ -69,24 +69,41 @@ def _fresh() -> dict:
     return json.loads(json.dumps(DEFAULT_STATE))
 
 
-def _load() -> dict:
-    try:
-        st = json.loads(STATE.read_text())
-        if not isinstance(st, dict):
-            return _fresh()
-    except Exception:
-        return _fresh()
+def _empty() -> dict:
+    return _fresh()
+
+
+def _complete(st: dict) -> dict:
     for k, v in DEFAULT_STATE.items():
         st.setdefault(k, json.loads(json.dumps(v)))
     return st
 
 
+def _load() -> dict:
+    """A torn tuner file is quarantined, not reset: the learned α history is
+    evidence, and silently starting over hides that it was lost."""
+    st = atomicio.read_json_or_default(STATE, _empty())
+    if not isinstance(st, dict):
+        atomicio.quarantine(STATE, "expected a JSON object")
+        return _empty()
+    return _complete(st)
+
+
 def _save(st: dict) -> None:
     st["history"] = st.get("history", [])[-HISTORY_LEN:]
-    try:
-        STATE.write_text(json.dumps(st, indent=2))
-    except Exception:
-        pass
+    atomicio.write_json(STATE, st)
+
+
+def update(fn) -> dict:
+    """Locked read-modify-write of the tuner state.
+
+    The old load-then-save let two writers (the app thread and a script) each
+    persist a stale copy of the other's history."""
+
+    def _apply(st: dict) -> dict:
+        return _complete(fn(_complete(st)))
+
+    return atomicio.update_json(STATE, _apply, _empty())
 
 
 def current_alpha() -> float:

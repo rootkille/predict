@@ -1053,12 +1053,10 @@ def latest_signals() -> dict:
     """Latest verdict per symbol from the stored prediction records."""
     out: dict = {}
     try:
-        skip = {"scorecard.json", "adaptive_state.json", "settings.json",
-                "watchlist.json", "paper_positions.json",
-        "tuning_state.json"}
+        from . import scoring
         latest: dict = {}
         for f in sorted(config.DATA_DIR.glob("*.json")):
-            if f.name in skip:
+            if scoring.is_state_file(f.name):
                 continue
             try:
                 rec = json.loads(f.read_text())

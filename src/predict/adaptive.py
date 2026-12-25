@@ -29,7 +29,7 @@ from datetime import datetime
 
 from zoneinfo import ZoneInfo
 
-from . import config
+from . import atomicio, config
 
 ET = ZoneInfo("America/New_York")
 STATE = config.DATA_DIR / "adaptive_state.json"
@@ -75,22 +75,35 @@ def _fresh_state() -> dict:
     return json.loads(json.dumps(DEFAULT_STATE))
 
 
-def _load_all() -> dict:
+def _empty() -> dict:
+    return {"version": 2, "symbols": {}}
+
+
+def _migrate(raw: dict) -> dict:
     """Full v2 file: {"version": 2, "symbols": {SYM: <state>}}.
 
     Migrates a v1 flat state file into the DEFAULT_SYMBOL bucket."""
-    try:
-        raw = json.loads(STATE.read_text())
-    except Exception:
-        return {"version": 2, "symbols": {}}
+    if not isinstance(raw, dict):
+        return _empty()
     if raw.get("version") == 2 and isinstance(raw.get("symbols"), dict):
         return raw
     # v1 (or unknown) → treat the flat state as the default symbol's bucket
     return {"version": 2, "symbols": {DEFAULT_SYMBOL: raw}}
 
 
+def _load_all() -> dict:
+    """A torn controller file is QUARANTINED, not reset.
+
+    This file is the calibration evidence base — the sigma EMA, the prob-bias
+    fit, the CUSUM history. The old loader returned an empty state on any
+    parse error, so one truncated write looked exactly like "never learned
+    anything", the controller started from neutral priors, and the next save
+    wrote that over the real history with nothing logged."""
+    return _migrate(atomicio.read_json_or_default(STATE, _empty()))
+
+
 def _save_all(all_st: dict) -> None:
-    STATE.write_text(json.dumps(all_st, indent=2))
+    atomicio.write_json(STATE, all_st)
 
 
 def _bucket(all_st: dict, symbol: str | None) -> dict:
@@ -112,10 +125,22 @@ def load_state(symbol: str | None = None) -> dict:
 
 
 def save_state(st: dict, symbol: str | None = None) -> None:
+    """Persist one symbol's bucket.
+
+    Read-modify-write in ONE locked transaction: the app thread's controller
+    and the score_pass subprocess both update this file, and the old
+    load-then-save let the later writer replace the whole file with its
+    older read — dropping the other symbol's bucket, or the same bucket's
+    newer history, without either process noticing."""
     st["history"] = st.get("history", [])[-HISTORY_LEN:]
-    all_st = _load_all()
-    all_st["symbols"][(symbol or DEFAULT_SYMBOL).upper()] = st
-    _save_all(all_st)
+    key = (symbol or DEFAULT_SYMBOL).upper()
+
+    def _apply(all_st: dict) -> dict:
+        all_st = _migrate(all_st)
+        all_st["symbols"][key] = st
+        return all_st
+
+    atomicio.update_json(STATE, _apply, _empty())
 
 
 def all_summaries() -> dict:

@@ -18,10 +18,10 @@ import yfinance as yf
 sys.path.insert(0, "src")
 from predict import options, signals, stability  # noqa: E402
 
+from predict import scoring  # noqa: E402
+
 ET = signals.ET
-SKIP = {"scorecard.json", "adaptive_state.json", "settings.json",
-        "watchlist.json", "paper_positions.json",
-        "tuning_state.json"}
+SKIP = scoring.STATE_FILES
 
 
 def held_results():
@@ -34,7 +34,14 @@ def held_results():
 
 
 def load_bars(day):
-    h = yf.Ticker("^XSP").history(period="1d", interval="1m")
+    """1-min tape for `day`.
+
+    period="1d" only ever yields TODAY, so this could not replay any earlier
+    day however the caller asked. 5d covers a recent week; older days come
+    back empty and main() says so instead of pretending."""
+    h = yf.Ticker("^XSP").history(period="5d", interval="1m")
+    if h.empty:
+        return h
     h.index = h.index.tz_convert(ET)
     return h[h.index.date == day]
 
@@ -64,11 +71,17 @@ def replay_exit(sig, bars, target):
             outlay = sig["premium"] * (1 + c)
             ret = round((mark * (1 - c) - outlay) / outlay * 100, 1)
             return ("🎯 TP" if hit_tp else "🛑 STOP"), t, px, ret, mfe, mae
+    if path.empty:
+        # signal created after the last bar of the tape — nothing to walk
+        return "⏱ n/a", target, None, None, 0.0, 0.0
     return "⏱ close", path.index[-1], float(path.Close.iloc[-1]), None, mfe, mae
 
 
 def main():
     day = datetime.now(ET).date()
+    for arg in sys.argv[1:]:
+        if not arg.startswith("--"):
+            day = datetime.fromisoformat(arg).date()
     bars = load_bars(day)
     if bars.empty:
         print("no bars for", day)

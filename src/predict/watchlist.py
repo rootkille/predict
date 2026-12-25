@@ -13,83 +13,100 @@ Entry shape:
 """
 from __future__ import annotations
 
-import json
-
-from . import config, settings
+from . import atomicio, config, settings
 
 WATCHLIST_FILE = config._ROOT / "watchlist.json"
 
 DEFAULTS = {"horizon": "30m", "enabled": True, "telegram_chat_id": ""}
+SEED = [{"symbol": "^XSP", **DEFAULTS}]
+
+
+def _normalize(items) -> list[dict]:
+    """Keep only well-formed entries, with defaults filled in."""
+    out = []
+    if isinstance(items, list):
+        for it in items:
+            if isinstance(it, dict) and it.get("symbol"):
+                out.append({**DEFAULTS, **it, "symbol": it["symbol"].upper()})
+    return out
 
 
 def load() -> list[dict]:
     """Read the watchlist; seed with ^XSP on first use. Never raises."""
-    try:
-        if WATCHLIST_FILE.exists():
-            items = json.loads(WATCHLIST_FILE.read_text())
-            if isinstance(items, list):
-                out = []
-                for it in items:
-                    if isinstance(it, dict) and it.get("symbol"):
-                        out.append({**DEFAULTS, **it, "symbol": it["symbol"].upper()})
-                if out:
-                    return out
-    except Exception:
-        pass
-    return [{"symbol": "^XSP", **DEFAULTS}]
+    items = _normalize(atomicio.read_json_or_default(WATCHLIST_FILE, []))
+    return items or list(SEED)
 
 
 def save(items: list[dict]) -> None:
-    WATCHLIST_FILE.write_text(json.dumps(items, indent=2))
+    atomicio.write_json(WATCHLIST_FILE, items)
+
+
+def _mutate(fn) -> list[dict]:
+    """Locked read-modify-write.
+
+    Every edit here used to load, change the list in memory, and write the
+    whole file back. Two edits in flight — two Settings tabs, or the watchlist
+    input firing on both Enter and blur — each wrote from their own older
+    read, so the second silently undid the first."""
+
+    def _apply(cur) -> list[dict]:
+        items = _normalize(cur) or list(SEED)
+        fn(items)
+        return items
+
+    return atomicio.update_json(WATCHLIST_FILE, _apply, [])
 
 
 def add(symbol: str, horizon: str = "30m", telegram_chat_id: str = "") -> list[dict]:
-    items = load()
     symbol = symbol.strip().upper()
-    for it in items:
-        if it["symbol"] == symbol:  # update in place
-            it.update({"horizon": horizon or it["horizon"],
-                       "telegram_chat_id": telegram_chat_id or it.get("telegram_chat_id", "")})
-            save(items)
-            return items
-    items.append({"symbol": symbol, "horizon": horizon or DEFAULTS["horizon"],
-                  "enabled": True, "telegram_chat_id": telegram_chat_id})
-    save(items)
-    return items
+
+    def _fn(items: list[dict]) -> None:
+        for it in items:
+            if it["symbol"] == symbol:  # update in place
+                it.update({"horizon": horizon or it["horizon"],
+                           "telegram_chat_id": telegram_chat_id
+                           or it.get("telegram_chat_id", "")})
+                return
+        items.append({"symbol": symbol, "horizon": horizon or DEFAULTS["horizon"],
+                      "enabled": True, "telegram_chat_id": telegram_chat_id})
+
+    return _mutate(_fn)
 
 
 def remove(symbol: str) -> list[dict]:
     symbol = symbol.strip().upper()
-    items = [it for it in load() if it["symbol"] != symbol]
-    save(items)
-    return items
+    return _mutate(
+        lambda items: items.__setitem__(
+            slice(None), [it for it in items if it["symbol"] != symbol]))
 
 
 def set_enabled(symbol: str, enabled: bool) -> list[dict]:
     symbol = symbol.strip().upper()
-    items = load()
-    for it in items:
-        if it["symbol"] == symbol:
-            it["enabled"] = bool(enabled)
-    save(items)
-    return items
+
+    def _fn(items: list[dict]) -> None:
+        for it in items:
+            if it["symbol"] == symbol:
+                it["enabled"] = bool(enabled)
+
+    return _mutate(_fn)
 
 
 def update(symbol: str, horizon: str | None = None, enabled: bool | None = None,
            telegram_chat_id: str | None = None) -> list[dict]:
     """Partial edit of one entry (Settings page). None = leave unchanged."""
     symbol = symbol.strip().upper()
-    items = load()
-    for it in items:
-        if it["symbol"] == symbol:
-            if horizon is not None:
-                it["horizon"] = horizon.strip() or DEFAULTS["horizon"]
-            if enabled is not None:
-                it["enabled"] = bool(enabled)
-            if telegram_chat_id is not None:
-                it["telegram_chat_id"] = telegram_chat_id.strip()
-    save(items)
-    return items
+
+    def _fn(items: list[dict]) -> None:
+        for it in items:
+            if it["symbol"] == symbol:
+                if horizon is not None:
+                    it["horizon"] = horizon.strip() or DEFAULTS["horizon"]
+                if enabled is not None:
+                    it["enabled"] = bool(enabled)
+                if telegram_chat_id is not None:
+                    it["telegram_chat_id"] = telegram_chat_id.strip()
+
+    return _mutate(_fn)
 
 
 def get(symbol: str) -> dict | None:

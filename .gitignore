@@ -11,6 +11,11 @@ logs/
 *.db
 *.db-wal
 *.db-shm
+# atomicio's O_EXCL sidecar locks and torn-write quarantine copies sit next to
+# the state files they guard, including at the repo root
+*.lock
+*.corrupt-*
+*.json.tmp.*
 
 # --- python ---
 __pycache__/
