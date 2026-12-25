@@ -2139,7 +2139,12 @@ async function loadSettings() {
       '<span class="hint">horizon σ must clear this or SKIP (move can\'t cover costs)</span></div>' +
     '<div class="set-row"><label>Max VIX1D</label>' +
       '<input type="number" step="1" min="10" value="' + (op.max_vix1d ?? 30) + '" style="max-width:90px" onchange="patchOpt(\'max_vix1d\',this)">' +
-      '<span class="hint">above this = IV spike → SKIP buys · news bursts always SKIP</span></div>' +
+      '<span class="hint">above this = IV spike → SKIP buys</span></div>' +
+    '<div class="set-row"><label>Release low-info bursts</label>' +
+      '<input type="checkbox" ' + (op.burst_release_low_information ? 'checked' : '') + ' onchange="patchSettings({options:{burst_release_low_information:this.checked}})">' +
+      '<span class="hint">a headline burst blocks the trade UNLESS the digest read the cluster as columns/op-eds ' +
+        '(low_information) — then it is waived and shown as “gate ~”. A real event (informational), or a burst it ' +
+        'never classified, still blocks. Untick to go back to every burst blocking</span></div>' +
     '<div class="set-row"><label>Cost %</label>' +
       '<input type="number" step="5" min="0" value="' + (op.cost_pct ?? 20) + '" style="max-width:90px" onchange="patchOpt(\'cost_pct\',this)">' +
       '<span class="hint">round-trip friction (spread+theta+slippage) as % of premium — used by the 30-min verdict gate; the day ticket measures the spread off the live chain instead</span></div>' +

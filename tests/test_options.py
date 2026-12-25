@@ -32,8 +32,9 @@ def paper_file(tmp_path, monkeypatch):
 
 def _rec(prob=0.62, spot=735.0, sigma=0.30, vix1d=15.0, burst=False,
          tmin=30, created="2026-12-24T10:00:00",
-         target="2026-12-24T10:30:00-05:00"):
-    return {
+         target="2026-12-24T10:30:00-05:00", burst_class=None,
+         count=8, sources=5):
+    rec = {
         "symbol": "^XSP",
         "created_at": created,
         "horizon": {"label": "in 30 min", "target_et": target,
@@ -43,8 +44,13 @@ def _rec(prob=0.62, spot=735.0, sigma=0.30, vix1d=15.0, burst=False,
                        "direction": "up", "prob_up": prob,
                        "range_85": [round(spot * 0.997, 2), round(spot * 1.003, 2)]},
         "features": {"vol_proxies": {"^VIX1D": vix1d, "^TNX": 4.3}},
-        "news_velocity": {"burst": burst, "verdict": "burst" if burst else "calm"},
+        "news_velocity": {"burst": burst, "verdict": "burst" if burst else "calm",
+                          "count_window": count, "burst_window_min": 60,
+                          "burst_sources": sources},
     }
+    if burst_class is not None:
+        rec["prediction"]["news_burst_class"] = burst_class
+    return rec
 
 
 # ---------------------------------------------------------------- verdicts
@@ -95,9 +101,90 @@ def test_evaluate_skip_iv_spike(settings_file):
 
 
 def test_evaluate_skip_news_burst(settings_file):
+    """An UNCLASSIFIED burst blocks. The gate fails closed by default: absent a
+    composition read there is nothing to waive on, and a gate that opens on
+    missing data is not a gate."""
     sig = options.evaluate(_rec(prob=0.70, burst=True))
     assert sig["action"] == "SKIP"
     assert any("burst" in r for r in sig["reasons"])
+    assert any("unverified" in r for r in sig["reasons"])
+    assert sig["waived"] == []
+
+
+def test_burst_low_information_is_released(settings_file):
+    """The digest read the headlines and called them columns and op-eds: there
+    is no event, so there is no IV to crush, and the IV-crush gate stands down.
+    The detector still fired, so the release is disclosed rather than silent."""
+    sig = options.evaluate(_rec(prob=0.70, burst=True,
+                                burst_class="low_information"))
+    assert sig["action"] == "CALL"
+    assert sig["reasons"] == [] or not any("burst" in r for r in sig["reasons"])
+    assert len(sig["waived"]) == 1
+    w = sig["waived"][0]
+    assert "WAIVED" in w and "LOW-information" in w
+    # the count and the source breadth travel with it — a waiver with no
+    # numbers behind it is not auditable
+    assert "8/60min" in w and "5 sources" in w
+
+
+def test_low_information_release_can_be_switched_off(settings_file):
+    settings.save({"options": {"burst_release_low_information": False}})
+    sig = options.evaluate(_rec(prob=0.70, burst=True,
+                                burst_class="low_information"))
+    assert sig["action"] == "SKIP"
+    assert any("switched off in settings" in r for r in sig["reasons"])
+    assert sig["waived"] == []
+
+
+def test_burst_informational_event_still_blocks(settings_file):
+    """Earnings, CPI, a real release: this is the IV-inflate-then-crush entry
+    the gate exists for. The setting that releases columns must not release
+    this, in any configuration."""
+    for off in (False, True):
+        settings.save({"options": {"burst_release_low_information": off}})
+        sig = options.evaluate(_rec(prob=0.70, burst=True,
+                                    burst_class="informational"))
+        assert sig["action"] == "SKIP", off
+        assert any("informational event" in r and "gate holds" in r
+                   for r in sig["reasons"]), off
+        assert sig["waived"] == [], off
+
+
+def test_a_waiver_never_decides_the_verdict(settings_file):
+    """The release removes ONE gate. It cannot manufacture a trade: the coin
+    flip still binds, and the waiver is still shown so the SKIP does not read
+    as though the news detector never ran."""
+    sig = options.evaluate(_rec(prob=0.50, burst=True,
+                                burst_class="low_information"))
+    assert sig["action"] == "SKIP"
+    assert any("coin flip" in r for r in sig["reasons"])
+    assert len(sig["waived"]) == 1
+    line = options.verdict_line(_rec(prob=0.50, burst=True,
+                                     burst_class="low_information"))
+    assert "gate ✗ coin flip" in line
+    assert "gate ~" in line and "WAIVED" in line
+
+
+def test_waiver_is_disclosed_on_a_trade(settings_file):
+    """A waived gate on a CALL is a risk the verdict is carrying. It goes out
+    with the verdict — the same disclosure family as the ungated-calendar
+    notice — because a waiver the trader cannot see is indistinguishable from
+    a gate that never ran."""
+    rec = _rec(prob=0.70, burst=True, burst_class="low_information")
+    line = options.verdict_line(rec)
+    assert "📈" in line and "CALL" in line
+    assert "gate ~" in line and "WAIVED" in line
+    # and the unwaived control carries no such line
+    assert "gate ~" not in options.verdict_line(_rec(prob=0.70))
+
+
+def test_burst_release_is_a_writable_setting(settings_file):
+    """The default is on, and the trader can turn it off from the Settings
+    page — a default the UI cannot reach is a default nobody chose."""
+    assert settings.WRITABLE["options"]["burst_release_low_information"] is bool
+    assert settings.load()["options"]["burst_release_low_information"] is True
+    settings.save({"options": {"burst_release_low_information": False}})
+    assert settings.load()["options"]["burst_release_low_information"] is False
 
 
 def test_evaluate_disabled(settings_file):

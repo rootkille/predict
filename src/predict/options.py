@@ -390,6 +390,11 @@ def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
     r = (vp.get("^TNX") or RISK_FREE_FALLBACK * 100) / 100.0
 
     reasons: list[str] = []
+    # Gates that fired and were deliberately released. They never decide the
+    # verdict — `reasons` does — but they are shown beside it, because a
+    # waiver the trader cannot see is indistinguishable from a gate that
+    # never ran.
+    waived: list[str] = []
     action = "SKIP"
     side = "call"
 
@@ -416,24 +421,44 @@ def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
     if vix1d is not None and vix1d > cfg["max_vix1d"]:
         reasons.append(f"VIX1D {vix1d:.0f} > {cfg['max_vix1d']:.0f} cap — IV spike")
     if burst:
-        # composition disclosure: the raw count trips on gift columns and
-        # op-eds exactly as hard as on a real event (the Dec-24 field case:
-        # 21 headlines the digest itself rated low-information). The gate
-        # still holds — an unverified burst is not worth overriding — but the
-        # reason must say what the burst IS, so one weak gate cannot erode
-        # trust in the strong ones beside it.
+        # A gate that fires on 84% of analyses is not a gate, it is a constant
+        # "no": over the 25 stored records 21 tripped it, and it was the
+        # second-most-common reason for a SKIP. The count threshold is 6
+        # headlines an hour, which for an index derivative inheriting every
+        # market headline is ordinary flow.
+        #
+        # The digest already reads the composition and classifies it, and the
+        # old comment here said the gate holds because "an unverified burst is
+        # not worth overriding" — but in the case that mattered the burst WAS
+        # verified, as low_information, and the gate ignored that. So:
+        #
+        #   low_information (columns, op-eds, gift guides) -> WAIVED. There is
+        #     no event, so there is no IV to crush; the disclosure still goes
+        #     out, in `waived`, so the trader can see the detector fired.
+        #   informational (earnings, CPI, a real release)   -> BLOCKS. This is
+        #     precisely the IV-inflation-then-crush entry the gate exists for.
+        #   anything else / unclassified                     -> BLOCKS. Absent
+        #     a classification there is nothing to waive on, and a gate that
+        #     fails open by default is not a gate.
         nv = rec.get("news_velocity") or {}
         cnt = nv.get("count_window") or 0
         win = nv.get("burst_window_min") or 60
         srcs = nv.get("burst_sources")
+        cls_raw = pred.get("news_burst_class")
         cls = {
             "informational": "digest: informational event",
             "low_information": "digest: LOW-information (columns/op-eds)",
-        }.get(pred.get("news_burst_class"),
-              "composition unverified — columns/op-eds count")
+        }.get(cls_raw, "composition unverified — columns/op-eds count")
         extra = f" · {srcs} sources" if srcs else ""
-        reasons.append(f"news burst {cnt}/{win}min{extra} — {cls} — "
-                       "IV-crush gate holds; verify before overriding")
+        head = f"news burst {cnt}/{win}min{extra} — {cls}"
+        if cls_raw == "low_information" and cfg.get("burst_release_low_information", True):
+            waived.append(head + " — WAIVED: no event behind it, "
+                                "nothing for IV to crush")
+        else:
+            why = ("release is switched off in settings"
+                   if cls_raw == "low_information"
+                   else "IV-crush gate holds; verify before overriding")
+            reasons.append(f"{head} — {why}")
 
     # 3b) scheduled macro events (CPI / NFP / FOMC) — known weeks ahead.
     # IV inflates into the release and crushes after it: paying inflated
@@ -588,6 +613,7 @@ def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
         "event": ev,                        # scheduled event in the horizon, if any
         "event_gap": event_gap,             # horizon outside the calendar's span
         "reasons": reasons,
+        "waived": waived,                   # gates that fired and were released
         # --- trade-ticket layer (chain-aware; all None-safe without chain) ---
         "chain": chain,                     # real bid/ask at the chosen strike
         "bid_line": bid_line,                # renderer-ready limit instruction
@@ -619,6 +645,11 @@ def verdict_line(rec: dict) -> str:
         out = ["⏸ <b>NO TRADE · SKIP</b>"]
         for r in (sig["reasons"] or [])[:3]:
             out.append(f"gate ✗ {r}")
+        # ...and the gates that fired and were let go. Without these the SKIP
+        # reads as though the news detector never ran, when in fact it fired
+        # and the digest's composition read decided not to hold.
+        for w in (sig.get("waived") or [])[:2]:
+            out.append(f"gate ~ {w}")
         oc = sig.get("override_cost_x100")
         if oc:
             out.append(f"overriding the SKIP: ${oc}/ct at risk (model prem basis)")
@@ -732,6 +763,13 @@ def verdict_line(rec: dict) -> str:
     # is ungated, and the verdict has to say so rather than look clear.
     if sig.get("event_gap"):
         line += f"\nℹ️ {sig['event_gap']}"
+    # A gate that fired and was released is a risk the verdict is carrying, so
+    # the trade branch says so too. A waiver the trader cannot see is
+    # indistinguishable from a gate that never ran — and on a 30-minute
+    # headline-driven index that is the difference between an informed entry
+    # and an unknown one.
+    for w in (sig.get("waived") or [])[:2]:
+        line += f"\nℹ️ gate ~ {w}"
     # tenor honesty: the model premium prices 30 minutes; the chain contract
     # runs to its expiry. When the two disagree materially, say so BEFORE
     # entry instead of letting the trader discover it in the fill.

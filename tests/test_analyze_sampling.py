@@ -133,3 +133,32 @@ def test_stored_verdict_replays_clean(stub, monkeypatch):
     assert rec.get("options_signal")            # verdict was produced
     result = replay.replay_verdict(rec)
     assert result["match"] is True
+
+
+# ------------------------------------------------- the burst composition ask
+
+def test_burst_briefing_demands_a_composition_read():
+    """The options gate releases an IV-crush block only on a `low_information`
+    classification, and reads nothing else. Across the 21 stored analyses that
+    reported a burst the model emitted news_burst_class on ZERO of them, so the
+    gate blocked 21 times out of 21 on "composition unverified" and the release
+    could never fire. The ask has to be on the page at the point the cluster is
+    counted, not only in the schema a hundred lines up."""
+    burst = analyze_mod.build_briefing(
+        "^XSP", {"news_velocity": {"burst": True, "verdict": "BURST: 21 in 60"},
+                 "news": []}, FIXED_FEATS)
+    assert "REQUIRED in the JSON below" in burst
+    assert "news_burst_class" in burst
+    assert "low_information" in burst
+
+    calm = analyze_mod.build_briefing(
+        "^XSP", {"news_velocity": {"burst": False, "verdict": "quiet tape"},
+                 "news": []}, FIXED_FEATS)
+    assert "REQUIRED in the JSON below" not in calm
+
+
+def test_prompt_schema_marks_the_class_mandatory():
+    """And the schema itself no longer calls it conditional — "ONLY when ...
+    Otherwise not_bursting" is what the model read as permission to drop it."""
+    src = analyze_mod.SYSTEM_PROMPT if hasattr(analyze_mod, "SYSTEM_PROMPT") else ""
+    assert "ALWAYS emit this key" in src

@@ -198,15 +198,34 @@ def test_no_chain_slice_keeps_model_behavior(settings_file):
 
 # ---------------------------------------------------------------- burst disclosure
 
-def test_burst_reason_discloses_composition(settings_file):
+def test_burst_release_discloses_composition(settings_file):
+    """The composition read still travels with the gate — it just decides the
+    gate now. A low_information burst is RELEASED (the user's call: the gate
+    fired on 21 of 25 analyses and hard-blocking meant no trade was ever
+    possible), and the release is printed rather than swallowed."""
     nv = {"burst": True, "count_window": 21, "burst_sources": 5,
           "burst_window_min": 60, "verdict": "BURST"}
     rec = _rec(prob=0.70, nv=nv, burst_class="low_information")
     sig = options.evaluate(rec)
+    assert not any("burst" in r for r in sig["reasons"])
+    assert len(sig["waived"]) == 1
+    w = sig["waived"][0]
+    assert "21/60min" in w and "5 sources" in w
+    assert "LOW-information" in w               # the digest's own reading
+    assert "WAIVED" in w
+    assert sig["action"] == "CALL"
+
+
+def test_low_information_gate_holds_when_the_release_is_off(settings_file):
+    """Same burst, release switched off: back to blocking, and the reason says
+    why rather than looking like an unverified composition."""
+    settings.save({"options": {"burst_release_low_information": False}})
+    nv = {"burst": True, "count_window": 21, "burst_sources": 5,
+          "burst_window_min": 60, "verdict": "BURST"}
+    sig = options.evaluate(_rec(prob=0.70, nv=nv, burst_class="low_information"))
     reason = next(r for r in sig["reasons"] if "burst" in r)
-    assert "21/60min" in reason and "5 sources" in reason
-    assert "LOW-information" in reason          # the digest's own reading
-    assert sig["action"] == "SKIP"              # the gate still holds
+    assert "LOW-information" in reason and "switched off in settings" in reason
+    assert sig["action"] == "SKIP"
 
 
 def test_burst_reason_unverified_without_digest_class(settings_file):

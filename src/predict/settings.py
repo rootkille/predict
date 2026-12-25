@@ -51,6 +51,12 @@ DEFAULTS = {
         # you pay none — at a $1.65 premium, $1.30 of commission is most of
         # the money at risk, and guessing it wrong hides real trades.
         "commission_rt_x100": 130.0,
+        # Release the IV-crush gate when the news digest has classified the
+        # burst as low_information (columns, op-eds, gift guides). It fired on
+        # 21 of 25 stored analyses, so with it hard-blocking the tool could
+        # not trade at all. An `informational` burst, or one the digest never
+        # classified, still blocks either way.
+        "burst_release_low_information": True,
     },
 }
 
@@ -65,7 +71,8 @@ WRITABLE = {
     "options": {"enabled": bool, "call_min_prob": float, "put_max_prob": float,
                 "flip_margin": float,
                 "min_move_pct": float, "max_vix1d": float, "cost_pct": float,
-                "commission_rt_x100": float},
+                "commission_rt_x100": float,
+                "burst_release_low_information": bool},
 }
 
 

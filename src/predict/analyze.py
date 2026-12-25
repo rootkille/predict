@@ -94,11 +94,16 @@ Then, on a new line, output a JSON block for machine scoring:
 "news_burst_class": "<informational|low_information|not_bursting>"}
 ```
 
-news_burst_class: ONLY when the news-velocity section reports a BURST, classify \
-the cluster you just read: "informational" if it is a real market event, \
-"low_information" if it is columns / op-eds / rehashed narrative / gift guides \
-(the raw count cannot tell the difference — your reading can). Otherwise \
-"not_bursting".
+news_burst_class: ALWAYS emit this key, never omit it. Read the cluster of \
+headlines the News velocity section counts and classify it: \
+"informational" if it is a real market event (earnings, CPI, a release, a \
+ruling), "low_information" if it is columns / op-eds / rehashed narrative / \
+gift guides (the raw count cannot tell the difference — your reading can), \
+"not_bursting" if the section reports normal flow. \
+\
+When the section reports a BURST, this key is the ONLY thing standing between \
+the trade and an IV-crush entry, so an omitted value is read as \
+"unclassified" and blocks the trade. Say which one it is.
 """
 
 
@@ -168,6 +173,17 @@ def build_briefing(symbol: str, collected: dict, feats: dict,
         parts.append(f"\n## News velocity\n  {nv['verdict']}")
         if nv.get("burst"):
             parts.append("  A headline burst means an active event the vol surface may not have priced — this justifies widening bands beyond 1σ with an explicit thesis.")
+            # Asked HERE, at the point the cluster is on the page, not only in
+            # the schema 100 lines up. Across the 21 stored analyses that
+            # reported a burst, the model emitted news_burst_class on ZERO of
+            # them — it dropped the key precisely when a burst fired, which is
+            # the only case the options gate reads it for. The result was a
+            # gate that blocked on "composition unverified" 21 times out of 21
+            # and a composition read that never happened.
+            parts.append(
+                "  REQUIRED in the JSON below: news_burst_class for THIS cluster "
+                "— \"informational\" (a real event) or \"low_information\" "
+                "(columns / op-eds / rehashed narrative). Do not omit it.")
 
     # --- self-healing controller state (already baked into the numbers above) ---
     try:
