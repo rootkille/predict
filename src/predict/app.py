@@ -635,6 +635,39 @@ def api_options_reset():
     return {"reset": True}
 
 
+@app.get("/api/broker")
+def api_broker():
+    """Alpaca PAPER wiring status and, when the switch is on, the live paper
+    account. Read-only: this endpoint never submits an order, whatever the
+    settings say — the write path is a separate switch and a separate call.
+
+    Never returns a key, only its last four."""
+    from . import broker
+    out = broker.status()
+    if out["enabled"]:
+        acct, err = broker.account()
+        out["account"] = None if err else {
+            "status": acct.get("status"),
+            "equity": acct.get("equity"),
+            "options_approved_level": acct.get("options_approved_level"),
+            "trading_blocklist": acct.get("trading_blocklist"),
+        }
+        if err:
+            out["account_error"] = err
+    return out
+
+
+@app.post("/api/broker/sync")
+def api_broker_sync(qty: int = 1):
+    """Mirror the simulated paper ledger onto the Alpaca PAPER account: work a
+    limit for every open position that has none, flatten every closed one whose
+    order is still out. Idempotent, and refused outright unless order placement
+    is switched on — a POST that silently did nothing would look like a sync
+    that ran."""
+    from . import options
+    return options.broker_sync(qty=qty)
+
+
 @app.get("/api/system")
 def api_system():
     """Read-only system facts shown on the Settings page."""

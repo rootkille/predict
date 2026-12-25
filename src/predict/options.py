@@ -1169,6 +1169,113 @@ def latest_signals() -> dict:
     return out
 
 
+def broker_sync(qty: int = 1) -> dict:
+    """Mirror the simulated paper ledger onto the Alpaca PAPER account.
+
+    The simulation stays the source of truth; the broker is the control. Every
+    open position that has no broker order yet gets one worked at the entry
+    price the simulation used, and every closed position whose order is still
+    open gets flattened. Running it twice is a no-op — the stamp on the
+    position is what makes it idempotent, and that matters because this is
+    driven by a button and a scheduler, not by a single caller.
+
+    Why a mirror and not a driver: the graded record — the calibration stats,
+    the win rate that gates real money — is computed from this ledger. If the
+    broker decided the entries, the thing being measured would change every
+    time a fill was rejected, and "is my signal any good" would become
+    "what did the broker's order router do today". Mirroring keeps the
+    simulation honest and puts the broker's answer beside it.
+
+    Refuses to run unless broker.place_orders is on. Never raises.
+    """
+    from . import broker as broker_mod
+    out = {"ran": False, "opened": [], "closed": [], "errors": [],
+           "reason": None}
+    if not broker_mod.place_orders_allowed():
+        out["reason"] = ("Alpaca paper order placement is off — set the "
+                         "broker switches in .env and on the Settings page")
+        return out
+    try:
+        state = _paper_load()
+        positions = state.get("positions", [])
+    except Exception as e:
+        out["reason"] = f"paper ledger unreadable: {e}"
+        return out
+
+    opened: list[tuple] = []      # (key, order payload result)
+    closed: list[tuple] = []
+    for pos in positions:
+        sym = broker_mod.underlying_of(pos.get("symbol") or "")
+        side = pos.get("side") or ""
+        strike = pos.get("strike")
+        expiry = ((pos.get("chain") or {}).get("expiry")
+                  or (pos.get("target_et") or "")[:10])
+        key = _pos_key(pos)
+        if pos.get("status") == "open" and not pos.get("broker_order"):
+            if not (sym and side and strike and expiry):
+                out["errors"].append(f"{sym} {side} {strike}: no strike or "
+                                     f"expiry to resolve a contract from")
+                continue
+            contract, err = broker_mod.find_contract(sym, side, strike, expiry)
+            if err:
+                out["errors"].append(f"{sym} {side} {strike} {expiry}: {err}")
+                continue
+            px = pos.get("premium") or 0.0
+            if px <= 0:
+                out["errors"].append(f"{sym} {side} {strike}: no entry price")
+                continue
+            body, err = broker_mod.submit_limit(
+                side, sym, strike, expiry, qty, px)
+            if err:
+                out["errors"].append(f"{sym} {side} {strike} @{px}: {err}")
+                continue
+            opened.append((key, {
+                "id": body.get("id"), "symbol": contract.get("symbol"),
+                "side": side, "qty": qty, "limit_price": round(px, 2),
+                "status": body.get("status"),
+                "submitted_at": datetime.now(ET).isoformat(timespec="seconds"),
+            }))
+        elif pos.get("status") == "closed" and pos.get("broker_order") \
+                and not pos.get("broker_closed"):
+            osym = (pos.get("broker_order") or {}).get("symbol")
+            body, err = broker_mod.close_position(osym)
+            if err:
+                out["errors"].append(f"close {osym}: {err}")
+                continue
+            closed.append((key, {
+                "symbol": osym,
+                "closed_at": datetime.now(ET).isoformat(timespec="seconds"),
+            }))
+
+    if not opened and not closed:
+        out["ran"] = True
+        out["reason"] = "nothing to do — every open position is placed and " \
+                        "every closed one is flattened"
+        return out
+
+    entry_stamp = dict(opened)       # position key -> broker order
+    exit_stamp = dict(closed)        # position key -> close receipt
+
+    def _apply(state: dict) -> dict:
+        for pos in state.get("positions", []):
+            k = _pos_key(pos)
+            if k in entry_stamp:
+                pos["broker_order"] = entry_stamp[k]
+            if k in exit_stamp:
+                pos["broker_closed"] = exit_stamp[k]
+        return state
+
+    try:
+        atomicio.update_json(PAPER_FILE, _apply, _EMPTY_LEDGER)
+    except Exception as e:
+        out["reason"] = f"ledger write-back failed: {e}"
+        return out
+    out["ran"] = True
+    out["opened"] = [v for _, v in opened]
+    out["closed"] = [v for _, v in closed]
+    return out
+
+
 def dashboard() -> dict:
     """Payload for GET /api/options."""
     return {

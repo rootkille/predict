@@ -2069,6 +2069,7 @@ async function loadSettings() {
   ]);
   const tg = s.telegram || {}, pr = s.predict || {}, tgs = sys.telegram || {};
   const op = opt.settings || {}, ops = opt.stats || {}, sv = s.server || {};
+  const br = s.broker || {};
   const healRows = Object.entries(heal).map(([sym, h]) =>
     '<tr><td style="font-weight:700">' + sEsc(sym) + '</td>' +
     '<td>×' + h.band_scale_applied + '</td><td>×' + h.sigma_scale_applied + '</td>' +
@@ -2153,6 +2154,15 @@ async function loadSettings() {
       '<span class="hint">your broker\'s ROUND-TRIP commission in cents per contract ($0.65 a leg = 130). ' +
         'This is the one cost the ticket cannot look up, and at a $1.65 premium it is most of the money ' +
         'at risk — set 0 if you pay none, or every ticket comes back "not tradeable"</span></div>' +
+    '<div class="set-row"><label>Alpaca paper — read</label>' +
+      '<input type="checkbox" ' + (br.enabled ? 'checked' : '') + ' onchange="patchSettings({broker:{enabled:this.checked}})">' +
+      '<span class="hint">lets the app read the paper account and look up contracts. ' +
+        (br.credentials ? 'keys loaded (' + br.key_mask + ')' : '<b>no keys in .env</b> — set ALPACA_KEY_ID / ALPACA_SECRET_KEY') +
+        ' · the host is fixed to paper-api.alpaca.markets and cannot be changed here</span></div>' +
+    '<div class="set-row"><label>Alpaca paper — orders</label>' +
+      '<input type="checkbox" ' + (br.place_orders ? 'checked' : '') + ' onchange="patchSettings({broker:{place_orders:this.checked}})">' +
+      '<button class="set-btn" onclick="syncBroker()">sync ledger now</button>' +
+      '<span class="hint" id="broker-sync-note">second, separate switch. With both on, “sync ledger now” works a limit for every open paper position and flattens every closed one on the PAPER account. The simulation stays the source of truth — the broker mirrors it, so a rejected fill never changes what is being graded</span></div>' +
     '<div class="set-row"><label>Paper loop</label>' +
       '<span class="hint" style="flex:1">' +
         (ops.closed ? 'closed ' + ops.closed + ' · W/R ' + (ops.win_rate != null ? Math.round(ops.win_rate*100) + '%' : '—') +
@@ -2246,6 +2256,24 @@ async function resetPaper() {
     await fetch('/api/options/reset', {method: 'POST'});
     loadSettings();
   } catch (e) { setFlash('reset failed', true); }
+}
+
+async function syncBroker() {
+  /* Mirror the simulated paper ledger onto the Alpaca PAPER account. The
+     server refuses unless order placement is switched on, and says so rather
+     than pretending to have synced. */
+  const note = $('broker-sync-note');
+  try {
+    const r = await fetch('/api/broker/sync', {method: 'POST'});
+    const j = await r.json();
+    if (!j.ran) { setFlash(j.reason || 'sync refused', true); if (note) note.textContent = j.reason || ''; return; }
+    const bits = [];
+    if (j.opened && j.opened.length) bits.push('worked ' + j.opened.length + ' order(s)');
+    if (j.closed && j.closed.length) bits.push('flattened ' + j.closed.length);
+    setFlash((bits.join(' · ') || 'nothing to sync') + (j.errors && j.errors.length ? ' — ' + j.errors.length + ' error(s)' : ''));
+    if (note && j.errors && j.errors.length) note.textContent = j.errors.join(' · ');
+    loadSettings();
+  } catch (e) { setFlash('sync failed', true); }
 }
 
 function saveToken() {

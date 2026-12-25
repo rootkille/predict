@@ -58,6 +58,18 @@ DEFAULTS = {
         # classified, still blocks either way.
         "burst_release_low_information": True,
     },
+    # Alpaca PAPER broker — the empirical check on the simulated paper loop.
+    # Both switches default off, and they are switched separately on purpose:
+    # `enabled` admits READ-ONLY calls (account, contract lookup, positions);
+    # `place_orders` is a second, independent gate on anything that submits.
+    # The API keys are NOT here — they live in .env and never in a file that
+    # the Settings page can read back. The host is a module constant in
+    # broker.py with no override, so no setting can point this at the live
+    # endpoint; a stray live key must not be able to place a real order.
+    "broker": {
+        "enabled": False,
+        "place_orders": False,
+    },
 }
 
 # Whitelist the PATCH endpoint accepts: {section: {key: python type}}.
@@ -73,6 +85,9 @@ WRITABLE = {
                 "min_move_pct": float, "max_vix1d": float, "cost_pct": float,
                 "commission_rt_x100": float,
                 "burst_release_low_information": bool},
+    # No keys here — only the two switches. An endpoint that accepted a secret
+    # would be an endpoint that stores and echoes one.
+    "broker": {"enabled": bool, "place_orders": bool},
 }
 
 
@@ -154,6 +169,16 @@ def public_view() -> dict:
     st["server"]["api_token"] = ""
     st["server"]["api_token_set"] = bool(at)
     st["server"]["api_token_mask"] = ("…" + at[-4:]) if len(at) > 4 else ""
+    # Broker wiring, so the Settings page can say whether the keys are loaded
+    # and which switches are armed. status() carries a last-4 of the key id and
+    # nothing else — the secret never reaches this payload.
+    try:
+        from . import broker as broker_mod
+        st["broker"] = broker_mod.status()
+    except Exception:
+        st["broker"] = {"credentials": False, "key_mask": "", "enabled": False,
+                        "place_orders": False, "armed": False,
+                        "paper_only": True, "base": ""}
     return st
 
 
