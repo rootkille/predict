@@ -82,7 +82,10 @@ def test_parse_fill_grammar():
     assert c["strike"] == 744.0 and c["entry"] == 1.75 and c["ct"] == 3
     c = fills.parse("Sold put 740 @0.95")
     assert c["cmd"] == "sell" and c["side"] == "put"
-    assert c["exit"] == 0.95 and c["ct"] == 1
+    assert c["exit"] == 0.95
+    # no count stated -> no count reported. Defaulting it to 1 made an
+    # unqualified "sell" mean "sell one of the four I hold".
+    assert "ct" not in c
     c = fills.parse("/fill CALL 744 @1.75 x2")   # group privacy-mode form
     assert c["cmd"] == "fill" and c["ct"] == 2
     c = fills.parse("fill ^SPY CALL 500 @2.50 2ct")
@@ -391,3 +394,91 @@ def test_db_migrates_adding_delta_column(db_file):
     cols = {r[1] for r in sqlite3.connect(db_file).execute(
         "PRAGMA table_info(fills)")}
     assert "delta" in cols
+
+
+# ---------------------------------------------------------------- parser honesty
+#
+# These are the misreads that put the wrong money in the books: a decimal
+# strike taken as the premium, and a bare ticker silently booked against
+# whatever the default symbol happens to be.
+
+def test_decimal_strike_is_not_the_premium():
+    """"bought SPX 74.4 2.10" used to record entry=74.4 — 35x the real
+    premium, and it passed the 0 < price < 100000 gate."""
+    c = fills.parse("bought SPX 74.4 2.10 3ct")
+    assert c["entry"] == 2.10
+    assert c["strike"] == 74.4
+
+
+def test_bare_ticker_is_not_silently_the_default_symbol():
+    """The symbol pattern required a leading caret, so every non-index
+    command fell back to ^XSP and the P&L was attributed to an instrument
+    the trader never named."""
+    assert fills.parse("fill ^SPY CALL 500 @2.50 2ct")["symbol"] == "^SPY"
+    assert fills.parse("bought SPY 400C 3.55 1ct")["symbol"] == "SPY"
+    assert fills.parse("fill XSP 5900C 3.55 2ct")["symbol"] == "XSP"
+
+
+def test_strike_glued_to_its_option_letter_is_seen():
+    """The number lookahead refused anything followed by a word character, so
+    the strike in "5900C 3.55" was never parsed at all."""
+    c = fills.parse("fill XSP 5900C 3.55 2ct")
+    assert c["strike"] == 5900.0 and c["entry"] == 3.55
+    assert fills.parse("fill XSP 744P 1.20 1ct")["strike"] == 744.0
+
+
+def test_marked_price_wins_over_every_other_number():
+    c = fills.parse("fill ^XSP CALL 744 at 1.75 x2")
+    assert c["entry"] == 1.75 and c["strike"] == 744.0 and c["ct"] == 2
+
+
+def test_side_and_connector_words_are_not_read_as_tickers():
+    assert fills.parse("fill CALL 744 @1.75 3ct")["symbol"] is None
+    assert fills.parse("sell PUT 740 @0.95")["symbol"] is None
+
+
+# ---------------------------------------------------------------- duplicate fills
+
+def test_a_redelivered_fill_is_recorded_once(db_file, paper_file):
+    """Telegram re-sends an update it got no ack for. Each delivery used to
+    insert another fill and double the trader's realized P&L."""
+    _write_pos(paper_file, _pos())
+    cmd = fills.parse("fill CALL 744 @1.75 3ct")
+    first = fills.record_fill(USER, cmd)
+    assert first["ok"] is True
+    again = fills.record_fill(USER, cmd)
+    assert again["ok"] is False and again.get("duplicate") is True
+    assert len(fills.user_pnl_rows(_pos())) == 1
+
+
+def test_a_genuine_second_entry_still_records(db_file, paper_file):
+    """Dedup keys on the substance of the fill, not on the sender alone."""
+    _write_pos(paper_file, _pos())
+    assert fills.record_fill(USER, fills.parse("fill CALL 744 @1.75 3ct"))["ok"]
+    second = fills.record_fill(USER, fills.parse("fill CALL 744 @1.80 3ct"))
+    assert second["ok"] is True
+
+
+# ---------------------------------------------------------------- partial exits
+
+def test_exit_closes_only_the_reported_contracts(db_file, paper_file):
+    """One "sell" message used to close EVERY open fill for the symbol, so a
+    scaled-in position was wiped out and banked P&L the trader never realised."""
+    _write_pos(paper_file, _pos())
+    fills.record_fill(USER, fills.parse("fill CALL 744 @1.75 2ct"))
+    fills.record_fill(USER, fills.parse("fill CALL 744 @1.85 2ct"))
+    out = fills.record_exit(USER, fills.parse("sell CALL 744 @2.10 2ct"))
+    assert out["ok"] and out["closed_ct"] == 2
+    assert "2 of 4" in out["note"]
+    assert out["total_pnl"] == round((2.10 - 1.85) * 2 * 100, 2)   # newest first
+    open_rows = [r for r in fills._query(
+        "SELECT * FROM fills WHERE status='open'")]
+    assert len(open_rows) == 1 and open_rows[0]["entry"] == 1.75
+
+
+def test_exit_without_a_count_still_closes_everything(db_file, paper_file):
+    _write_pos(paper_file, _pos())
+    fills.record_fill(USER, fills.parse("fill CALL 744 @1.75 2ct"))
+    fills.record_fill(USER, fills.parse("fill CALL 744 @1.85 2ct"))
+    out = fills.record_exit(USER, fills.parse("sell CALL 744 @2.10"))
+    assert out["closed_ct"] == 4 and "note" not in out
