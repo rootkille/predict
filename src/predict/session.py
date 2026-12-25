@@ -450,6 +450,20 @@ def status_line(now_et: datetime, slots: list[dict]) -> str:
     return f"live · {nxt_txt}"
 
 
+def grade_slot(pred: dict | None, status: str, actual_dir: str | None) -> None:
+    """Grade one slot's prediction in place. `hit` stays None until the slot is
+    done AND the tape says which way it went.
+
+    Extracted from board() so it can be tested. The test for this used to
+    reimplement the grading inline and assert on its own reimplementation,
+    which passes no matter what board() does — a green test that cannot fail.
+    """
+    if not pred or status != "done" or not actual_dir:
+        return
+    pred["hit"] = (pred["direction"] == actual_dir
+                   if pred.get("direction") else None)
+
+
 def board(symbol: str, now_et: datetime | None = None) -> dict:
     """Full session board payload for the UI/API."""
     now_et = now_et or datetime.now(ET)
@@ -512,9 +526,7 @@ def board(symbol: str, now_et: datetime | None = None) -> dict:
         s["actual_pts"] = st.get("actual_pts")
         s["actual_dir"] = st.get("actual_dir")
         pred = pred_by_slot.get(s["start"])
-        if pred and s["status"] == "done" and s["actual_dir"]:
-            pred["hit"] = (pred["direction"] == s["actual_dir"]
-                           if pred.get("direction") else None)
+        grade_slot(pred, s["status"], s["actual_dir"])
         s["prediction"] = pred
 
     # session-plan layer: slots that haven't opened get a CONDITIONAL plan row

@@ -148,16 +148,44 @@ identity:
 | `OMLX_BASE_URL` | `http://localhost:18000/v1` |
 | `OMLX_API_KEY` | `omlx` |
 | `OMLX_MODEL` | auto-detect from `/v1/models` |
+| `PREDICT_HOST` | `0.0.0.0` |
+| `PREDICT_TOKEN` | *(unset — no auth)* |
+
+### The port is open on purpose; the API is not
+
+The server binds `0.0.0.0` so the UI is reachable from the LAN. That also makes
+every route reachable from the LAN — including `POST /api/settings/calibration/reset`,
+`PATCH /api/settings` and `POST /api/analyze`. With `PREDICT_TOKEN` unset,
+nothing asks who you are, and the app says so on every boot.
+
+Set `PREDICT_TOKEN` (or Settings → Server access) and every non-loopback
+`/api/` request must send it as `X-Predict-Token`. Loopback never needs it, so
+the container healthcheck and a local `curl` keep working. The HTML shell is
+never gated — a browser that cannot load the page cannot be given the token —
+and the UI keeps it in `localStorage` rather than a query string, where it
+would land in access logs, history and any `Referer`.
+
+To lock it down completely instead, run with `PREDICT_HOST=127.0.0.1`.
 
 ## API
 
 - `POST /api/analyze` `{"symbol": "^XSP", "horizon": "close"}` → full record
-- `GET /api/history?symbol=&limit=` → past predictions
-- `GET /api/health` → oMLX connectivity + model name
+- `GET /api/ticket?symbol=` → the day ticket: direction, the number to bid,
+  when to sell, and the dollars at risk (premium + measured spread + your
+  commission). This is the answer to "what do I do today"; everything else is
+  context for it.
+- `GET /api/health` → a real probe of the oMLX server, not the configured model
+  name. Returns 503 when the model server is unreachable or serving a different
+  model than the calibration assumes, and lists quarantined files.
+- `GET /api/history?symbol=&limit=` → past predictions, newest first by
+  analysis time (not by filename).
 
 ## Notes / limitations
 
-- Trading-day math ignores market holidays (weekends only).
+- The trading calendar is hardcoded through 2027-12-31 (`config.CALENDAR_THROUGH`).
+  Past that, every weekday looks like a normal trading day and the holidays are
+  wrong — extend `MARKET_HOLIDAYS`/`HALF_DAYS` before the year runs out, or the
+  system will be confidently wrong about December.
 - News is Google News RSS — headline-level only, no full articles.
 - Sub-hour predictions are mostly the market's own vol pricing; treat the
   LLM's tilt as marginal.

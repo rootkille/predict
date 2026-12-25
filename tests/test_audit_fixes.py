@@ -10,10 +10,14 @@ senior-review pass, each pinned by a test:
   7. flat direction scores on genuinely quiet markets
 """
 import json
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
 from predict import adaptive, features, scoring, signals, validate
+
+ET = ZoneInfo("America/New_York")
 
 
 # ---------------------------------------------------------------- 1. true 85% bands
@@ -59,7 +63,11 @@ def test_validator_rejects_fake_85_band():
     out, flags = validate.validate(pred, feats)
     assert any("widened" in f for f in flags)
     half = (out["range_85"][1] - out["range_85"][0]) / 2
-    assert half >= 700.0 * validate.MIN_BAND_SIGMA * 0.5 / 100
+    # A literal, not `validate.MIN_BAND_SIGMA`: deriving the expectation from
+    # the constant under test makes the assertion true whatever the constant
+    # is set to. 1.4395σ of a 0.5% move on 700 is 5.038.
+    assert half == pytest.approx(700.0 * 1.4395 * 0.5 / 100, rel=1e-3)
+    assert half >= 700.0 * 1.4395 * 0.5 / 100 - 1e-6
 
 
 def test_validator_accepts_true_85_band():
@@ -132,14 +140,57 @@ def test_approximate_actual_skips_controller(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- 5. RV session filter
 
-def test_rv_filter_excludes_premarket():
+def _tape(closes, end):
     import pandas as pd
-    idx = pd.date_range("2026-12-22 09:00", periods=400, freq="min", tz="America/New_York")
-    df = pd.DataFrame({"Close": range(400)}, index=idx)
-    mask = (((df.index.hour == 9) & (df.index.minute >= 30))
-            | ((df.index.hour > 9) & (df.index.hour < 16)))
-    kept = df[mask]
-    assert kept.index[0].hour == 9 and kept.index[0].minute == 30
+    idx = pd.date_range(end=end, periods=len(closes), freq="min", tz="America/New_York")
+    return pd.DataFrame({"Close": list(closes)}, index=idx)
+
+
+def test_rv_refuses_a_stale_tape_instead_of_guessing(monkeypatch):
+    """The real function, not a mask that merely looks like it.
+
+    This test used to build a DataFrame, apply a 9:30–16:00 mask to it and
+    assert the mask worked — it never called quality.realized_vol_pct, so the
+    rule it named ("stale tape: omit, never guess vol") was untested, and the
+    mask itself exists nowhere in the code."""
+    from predict import quality
+    now = datetime.now(ET)
+    fresh = _tape([100.0 + (i % 7) * 0.1 for i in range(80)], now - timedelta(minutes=1))
+    monkeypatch.setattr(quality, "minute_bars", lambda s, **kw: fresh)
+    vol, via = quality.realized_vol_pct("^XSP")
+    assert vol is not None and vol > 0 and via is None
+
+    stale = _tape([100.0 + (i % 7) * 0.1 for i in range(80)],
+                  now - timedelta(minutes=quality.MAX_LAG_MIN + 60))
+    monkeypatch.setattr(quality, "minute_bars", lambda s, **kw: stale)
+    assert quality.realized_vol_pct("^XSP") == (None, None)
+
+
+def test_rv_refuses_a_too_short_tape(monkeypatch):
+    from predict import quality
+    now = datetime.now(ET)
+    short = _tape([100.0 + (i % 5) * 0.1 for i in range(10)], now - timedelta(minutes=1))
+    monkeypatch.setattr(quality, "minute_bars", lambda s, **kw: short)
+    assert quality.realized_vol_pct("^XSP") == (None, None)
+
+
+def test_rv_falls_back_to_the_proxy_and_says_so(monkeypatch):
+    """An unlabeled proxy vol is a lie by omission — the second return value
+    exists precisely so the UI can say which tape the number came from."""
+    from predict import quality
+    now = datetime.now(ET)
+    tape = _tape([100.0 + (i % 7) * 0.1 for i in range(80)], now - timedelta(minutes=1))
+    calls = []
+
+    def fake(symbol, **kw):
+        calls.append(symbol)
+        return tape if symbol == "SPY" else None      # ^XSP has no feed at all
+
+    monkeypatch.setattr(quality, "minute_bars", fake)
+    vol, via = quality.realized_vol_pct("^XSP")
+    assert vol is not None
+    assert via and "SPY" in via
+    assert "^XSP" in calls
 
 
 # ---------------------------------------------------------------- 6. duplicate targets

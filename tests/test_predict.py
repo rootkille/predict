@@ -26,8 +26,11 @@ def test_horizon_clock_time():
 def test_horizon_clock_time_past_rolls_to_next_day():
     now = datetime(2026, 12, 23, 16, 30, tzinfo=ET)
     h = features.parse_horizon("12:30", now)
-    # target must be in the future
-    assert h["target_et"] > now.isoformat()
+    # Target must be in the future. Parse, don't compare strings: target_et
+    # carries a UTC offset and now.isoformat() carries a different one, so a
+    # lexicographic compare is right only while both offsets happen to match.
+    from datetime import datetime as _dt
+    assert _dt.fromisoformat(h["target_et"]) > now
 
 
 def test_horizon_close():

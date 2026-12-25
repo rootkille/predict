@@ -1,7 +1,7 @@
 [project]
 name = "predict"
 version = "0.1.0"
-description = "Add your description here"
+description = "Direction / bid / exit ticket for one instrument per session"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -12,7 +12,11 @@ dependencies = [
 ]
 
 [project.scripts]
-predict = "predict:main"
+# Was `predict = "predict:main"`, which resolves to a top-level `predict`
+# module that does not exist — the package is `predict.app`. `uv run predict`
+# failed with ModuleNotFoundError, so the only documented way to start the app
+# was the one that did not work.
+predict = "predict.app:main"
 
 [build-system]
 requires = ["uv_build>=0.14.0,<0.15.0"]

@@ -308,8 +308,11 @@ def test_fmt_prediction_dollar_per_contract(settings_file):
     $/contract (points x100), CALL side positive from spot to TP."""
     from predict import telegram
     msg = telegram.fmt_prediction(_rec(prob=0.62, spot=735.0, sigma=0.30))
-    # TP = 737.21 (+2.21 pts -> ~+$221/ct), stop 734.12 (-0.88 -> ~$88/ct)
-    assert "+$2" in msg and "/ct" in msg
+    # TP = 737.21 (+2.21 pts -> +$221/ct), stop 734.12 (-0.88 -> -$88/ct).
+    # Was `"+$2" in msg`, which "+$221" satisfies — so the assertion passed on
+    # the take-profit alone and would still pass with no stop loss printed at
+    # all. Check the stop's own number. Note the message uses U+2212, not "-".
+    assert "+$221/ct" in msg and "\u2212$88/ct" in msg and "/ct" in msg
     assert "take-profit" in msg and "cut" in msg
 
 

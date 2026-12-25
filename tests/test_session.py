@@ -100,22 +100,33 @@ def test_slot_predictions_maps_and_filters(tmp_path, monkeypatch):
 
 
 def test_slot_hit_grading():
-    """A done slot grades the slot prediction: direction match = hit."""
-    now = datetime(2026, 12, 24, 13, 30, tzinfo=ET)  # after the half-day close
-    slots = session.session_slots(datetime(2026, 12, 24, 9, 0, tzinfo=ET))
-    moves = {s["start"]: {"status": "done", "actual_pts": 1.2 if i % 2 == 0 else -0.8,
-                          "actual_dir": "up" if i % 2 == 0 else "down"}
-             for i, s in enumerate(slots)}
-    # simulate the merge board() does
-    preds = {"09:30": {"direction": "up", "hit": None},
-             "10:00": {"direction": "up", "hit": None}}
-    for s in slots:
-        st = moves.get(s["start"]) or {}
-        pred = preds.get(s["start"])
-        if pred and st.get("status") == "done" and st.get("actual_dir"):
-            pred["hit"] = pred["direction"] == st["actual_dir"]
-    assert preds["09:30"]["hit"] is True   # up call, up slot
-    assert preds["10:00"]["hit"] is False  # up call, down slot
+    """A done slot grades the slot prediction: direction match = hit.
+
+    Calls the grader board() actually uses. This test used to reimplement the
+    grading inline and assert on its own copy, so it stayed green whatever
+    board() did — including when board() graded nothing at all."""
+    up_call = {"direction": "up", "hit": None}
+    session.grade_slot(up_call, "done", "up")
+    assert up_call["hit"] is True
+
+    down_slot = {"direction": "up", "hit": None}
+    session.grade_slot(down_slot, "done", "down")
+    assert down_slot["hit"] is False
+
+    # not done yet, and no tape direction: neither is a grade
+    pending = {"direction": "up", "hit": None}
+    session.grade_slot(pending, "upcoming", None)
+    assert pending["hit"] is None
+    session.grade_slot(dict(pending), "done", None)
+    assert pending["hit"] is None
+
+    # a prediction with no direction is not a miss, it is a non-answer
+    blank = {"direction": None, "hit": None}
+    session.grade_slot(blank, "done", "up")
+    assert blank["hit"] is None
+
+    # and a missing prediction is a no-op, not a crash
+    session.grade_slot(None, "done", "up")
 
 
 # ---------------------------------------------------------------- board line
