@@ -909,23 +909,46 @@ function renderTracking(t, livePrice) {
 
   // verdict / grading result
   const v = $('tr-verdict');
-  if (score && score.error == null) {
+  if (score && score.error != null) {
+    // A grade that could not be computed used to fall through to the empty
+    // branch and render nothing at all — the panel showed a target, a
+    // countdown and a band meter with no result and no reason.
+    v.innerHTML = '<div class="verdict wait">⚠ Not graded — ' +
+      esc(score.error) + '</div>';
+  } else if (score) {
     const pp = score.point_error_pct;
+    // An approximate actual (bridged from a proxy, or the latest available
+    // bar when the target's tape ran out) is NOT a settled result. Printing
+    // it as a clean green ✓ claimed a win the data does not support — and
+    // the controller deliberately refuses to learn from these, so the grade
+    // is diagnostic only.
+    const approx = /approximate|bridged|latest available/i
+      .test(score.actual_method || '');
     const good = score.in_85 && (pp == null || Math.abs(pp) <= 0.5);
     const diag = (score.diagnosis || []).map(c => c.cause).join(', ');
     let chips = '';
-    if (diag) chips += '<span class="chip">diagnosis: ' + diag + '</span>';
-    if (score.self_healing && Object.keys(score.self_healing).length)
-      chips += '<span class="chip">healed: ' + Object.keys(score.self_healing).join(', ') + '</span>';
+    if (diag) chips += '<span class="chip">diagnosis: ' + esc(diag) + '</span>';
+    const heal = score.self_healing || {};
+    const healKeys = Object.keys(heal);
+    if (healKeys.length) {
+      // "healed: skipped" said nothing. Print what happened, and why.
+      chips += heal.skipped
+        ? '<span class="chip">not fed to the controller: ' + esc(heal.skipped) + '</span>'
+        : '<span class="chip">healed: ' + esc(healKeys.join(', ')) + '</span>';
+    }
     const extra = (score.actual_method && score.actual_method !== 'direct feed')
-      ? '<div style="font-size:11px;color:var(--faint);margin-top:6px">graded via ' + score.actual_method + '</div>'
+      ? '<div style="font-size:11px;color:var(--faint);margin-top:6px">graded via '
+        + esc(score.actual_method) + '</div>'
       : '';
-    v.innerHTML = '<div class="verdict ' + (good ? 'good' : 'bad') + '">' +
-      (good ? '✓ Landed inside the 85% band' : '✗ Missed the 85% band') +
-      (pp != null ? ' · point error ' + fmtSigned(pp, 3) + '%' : '') +
-      (score.direction_hit != null ? ' · direction ' + (score.direction_hit ? '✓' : '✗') : '') +
-      (chips ? '<div class="chips">' + chips + '</div>' : '') +
-      '</div>' + extra;
+    const head = approx
+      ? '≈ Approximate grade — ' + (good ? 'inside' : 'outside') + ' the 85% band, on a reconstructed price'
+      : (good ? '✓ Landed inside the 85% band' : '✗ Missed the 85% band');
+    v.innerHTML = '<div class="verdict ' + (approx ? 'wait' : (good ? 'good' : 'bad')) + '">'
+      + head
+      + (pp != null ? ' · point error ' + fmtSigned(pp, 3) + '%' : '')
+      + (score.direction_hit != null ? ' · direction ' + (score.direction_hit ? '✓' : '✗') : '')
+      + (chips ? '<div class="chips">' + chips + '</div>' : '')
+      + '</div>' + extra;
   } else if (passed) {
     v.innerHTML = '<div class="verdict wait">⏳ Target passed — awaiting next scoring pass (every 30 min)</div>';
   } else { v.innerHTML = ''; }
@@ -1582,7 +1605,12 @@ function gauge(label, value, min, max, neutral, nStr) {
 
 async function loadHeal() {
   try {
-    const res = await fetch('/api/selfhealing');
+    // Per-symbol, like every other card. The route has always taken ?symbol=
+    // and the UI never sent it, so the calibration gauges showed ^XSP's
+    // controller no matter which symbol was selected — and the card sat
+    // beside numbers for the symbol actually on screen.
+    const res = await fetch('/api/selfhealing?symbol=' +
+      encodeURIComponent(state.symbol || ''));
     const h = await res.json();
     const log = (h.recent_updates || []).slice().reverse();
 
@@ -1737,6 +1765,8 @@ function pollHealth() {
     if (j.status === 'ok') {
       el.className = 'health ok';
       el.title = 'oMLX reachable — ' + (j.omlx_model || '');
+      const w = $('syswarn');
+      if (w) w.hidden = true;          // recovered — clear the banner
     } else {
       el.className = 'health bad';
       const bits = [j.error || 'oMLX unreachable'];
@@ -1749,10 +1779,6 @@ function pollHealth() {
         w.textContent = '⚠ ' + bits.join(' · ') +
           ' — analyses will fail until this clears';
       }
-    }
-    else {
-      const w = $('syswarn');
-      if (w) w.hidden = true;
     }
   }).catch(() => {
     $('health').className = 'health bad';
