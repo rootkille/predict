@@ -72,3 +72,140 @@ def test_page_has_no_unclosed_script_tags():
     html = PAGE.read_text()
     assert html.count("<script") == html.count("</script>"), "unbalanced <script>"
     assert html.count("<style") == html.count("</style>"), "unbalanced <style>"
+
+
+# ---------------------------------------------------------------- driving it
+#
+# --check proves the script parses. It says nothing about whether a renderer
+# RUNS: a misspelled variable inside renderTicket is invisible to a parser and
+# surfaces in the browser as a panel that stays blank, which is the same
+# symptom that shipped for four commits in 1e045b6 — arrived at differently,
+# caught by nothing. So the renderers are executed here against real payloads
+# on a stub DOM, and what they DRAW is asserted, not just that they survived.
+
+_HARNESS = r"""
+const fs = require('fs'), vm = require('vm');
+const html = fs.readFileSync(process.argv[2], 'utf8');
+const script = html.match(/<script[^>]*>([\s\S]*?)<\/script>/)[1];
+
+const ids = new Set([...html.matchAll(/id="([^"]+)"/g)].map(x => x[1]));
+const store = {};
+function el(id) {
+  if (!store[id]) store[id] = {
+    id, innerHTML: '', textContent: '', className: '', title: '', hidden: false,
+    style: {}, dataset: {}, value: '',
+    classList: { add(){}, remove(){}, toggle(){}, contains(){ return false; } },
+    appendChild(){}, addEventListener(){}, remove(){}, scrollIntoView(){},
+    focus(){}, querySelector(){ return el('q'); }, querySelectorAll(){ return []; },
+  };
+  return store[id];
+}
+global.document = {
+  getElementById: id => (ids.has(id) ? el(id) : null),
+  querySelector: sel => el(String(sel).replace(/[^a-z0-9]/gi, '')),
+  querySelectorAll: () => [], addEventListener(){},
+  body: el('body'), documentElement: el('html'), createElement: () => el('n'),
+};
+global.window = global;
+global.location = { search: '', href: 'http://x/', reload(){} };
+global.navigator = { userAgent: 'node' };
+global.localStorage = { getItem: () => null, setItem(){}, removeItem(){} };
+global.setInterval = () => 0;
+global.setTimeout = () => 0;
+global.clearTimeout = () => {};
+global.fetch = () => Promise.resolve({ ok: false, json: () => Promise.resolve({}) });
+global.EventSource = function () { return { addEventListener(){}, close(){} }; };
+
+vm.runInThisContext(script, { filename: 'page.js' });
+
+const EXIT = { action: 'plan', limit_x100: 165, tp_value_x100: 320,
+  cut_value_x100: 80, take_profit: 739.4, cut: 746.8, out_by: '16:00',
+  profit_x100: 320, loss_x100: 80, max_loss_x100: 253, reward_risk: 1.3,
+  breakeven_move: 0.88, friction_x100: 138 };
+const POS = { side: 'put', strike: 743, premium: 1.65, premium_source: 'chain',
+  target_et: '2026-12-28T16:00:00', opened_at: '2026-12-28T10:15:00',
+  exit_target: 739.4, exit_stop: 746.8, expiry: '2026-12-28' };
+const strip = h => String(h || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+
+const cases = {
+  same_side: { payload: {
+    symbol: '^XSP', tradable: true, spot: 743.21, spot_source: 'live',
+    direction: { side: 'PUT', prob_up: 0.22, source: 'day model', slots: {}, reasons: [] },
+    bid: { action: 'quote', expiry: '2026-12-28', strike: 743, limit_x100: 165,
+           never_above_x100: 180, spread_pct: 4.2, quoted_hhmm: '13:05' },
+    exit: EXIT, position: POS, reasons: [] }, side: 'PUT' },
+  reversal: { payload: {
+    symbol: '^XSP', tradable: true, spot: 743.21, spot_source: 'daily_close',
+    direction: { side: 'CALL', prob_up: 0.71, source: 'day model', slots: {}, reasons: [] },
+    bid: { action: 'quote', expiry: '2026-12-28', strike: 744, limit_x100: 150,
+           never_above_x100: 170, spread_pct: 5.1, quoted_hhmm: '13:05' },
+    exit: EXIT, position: POS, reasons: [] }, side: 'CALL' },
+  no_position: { payload: {
+    symbol: '^XSP', tradable: false, spot: 743.21, spot_source: 'record',
+    direction: { action: 'SKIP', side: null, prob_up: 0.51, source: 'day model', reasons: [] },
+    bid: { action: 'no-quote', reasons: ['no direction or no spot'] },
+    exit: { action: 'no-plan', reasons: ['nothing to plan'] },
+    reasons: ['Friday 25 Dec is not a trading day'] }, side: null },
+};
+
+const out = { cases: {}, errors: [] };
+for (const [name, c] of Object.entries(cases)) {
+  try {
+    renderTicket(c.payload);
+    out.cases[name] = {
+      open_display: store['tk-open'].style.display,
+      open_text: strip(store['tk-open'].innerHTML),
+      what: strip(store['tk-what'].innerHTML),
+      side: strip(store['tk-side'].innerHTML),
+    };
+  } catch (e) { out.errors.push(name + ': ' + e.message); }
+}
+// the tracking card's position line, with and without a bet on the table
+try {
+  renderTrackPosition(Object.assign({ position: POS }, cases.same_side.payload));
+  out.track_with = { display: store['tr-pos'].style.display,
+                     text: strip(store['tr-pos'].innerHTML) };
+  renderTrackPosition({ prediction: null });
+  out.track_without = { display: store['tr-pos'].style.display };
+} catch (e) { out.errors.push('renderTrackPosition: ' + e.message); }
+process.stdout.write(JSON.stringify(out));
+"""
+
+
+@pytest.mark.skipif(NODE is None, reason="node not available to run the renderers")
+def test_the_ticket_renderers_run_and_say_what_they_mean(tmp_path):
+    """The open-position banner is the only thing on the page that tells a
+    trader he is already in a bet. It has to render, and it has to say
+    different things for "same direction again" and "this reverses you"."""
+    import json
+
+    js = tmp_path / "harness.js"
+    js.write_text(_HARNESS)
+    r = subprocess.run([NODE, str(js), str(PAGE)], capture_output=True, text=True)
+    assert r.returncode == 0, f"harness failed to run:\n{r.stderr.strip()[:800]}"
+    out = json.loads(r.stdout)
+    assert not out["errors"], f"a renderer threw: {out['errors']}"
+
+    c = out["cases"]
+    assert c["same_side"]["open_display"] == "flex"
+    assert "PUT already open" in c["same_side"]["open_text"]
+    assert "739.40" in c["same_side"]["open_text"]        # the take level
+    assert "746.80" in c["same_side"]["open_text"]        # the cut level
+    assert "hold/roll" in c["same_side"]["open_text"]
+
+    # the reversal is the case that matters: it must not read like an alert
+    assert "OPPOSITE" in c["reversal"]["open_text"]
+    assert "wobble" in c["reversal"]["open_text"]
+
+    assert c["no_position"]["open_display"] == "none"
+    assert c["no_position"]["side"].endswith("NO DIRECTION")
+
+    # and the spot's provenance is printed next to the digits, differently
+    # for a live quote and for the two stale sources
+    assert "live quote" in c["same_side"]["what"]
+    assert "last DAILY close" in c["reversal"]["what"]
+    assert "model record" in c["no_position"]["what"]
+
+    assert out["track_with"]["display"] == "flex"
+    assert "holding PUT" in out["track_with"]["text"]
+    assert out["track_without"]["display"] == "none"
