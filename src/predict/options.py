@@ -341,6 +341,16 @@ def _open_position(symbol: str, now: datetime | None = None) -> dict | None:
         return None
 
 
+def open_position(symbol: str, now: datetime | None = None) -> dict | None:
+    """Public face of _open_position for callers outside this module.
+
+    The ticket needs it to say "you already hold this", and the flip guard in
+    evaluate() needs the same answer to decide whether a reversal is allowed.
+    Both must ask the same question and get the same position, so there is one
+    rule here and two callers."""
+    return _open_position(symbol, now)
+
+
 def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
     """Derive the CALL/PUT/SKIP verdict for one prediction record.
     Returns None when the layer is disabled or the record lacks a verdict

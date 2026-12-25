@@ -469,3 +469,124 @@ def test_only_a_record_aimed_at_the_close_is_a_day_ticket():
     # garbage degrades to "not a day ticket", never to a crash
     for bad in ({}, {"horizon": {}}, {"horizon": {"target_et": "banana"}}):
         assert not telegram._is_day_horizon(bad)
+
+
+# ------------------------------------------------- the bet already on the table
+
+
+def _seed_position(tmp_path, monkeypatch, side="PUT", strike=740.0,
+                   created="2026-12-23T11:00:00",
+                   target="2026-12-23T16:00:00"):
+    """Write one open paper position and point the ledger at a temp file."""
+    import json
+
+    from predict import options
+    p = tmp_path / "paper_positions.json"
+    p.write_text(json.dumps({"positions": [{
+        "symbol": "^XSP", "side": side, "action": "TRADE", "strike": strike,
+        "spot": 740.0, "premium": 4.80, "premium_source": "chain",
+        "target_et": target, "created_at": created,
+        "opened_at": "2026-12-23T11:05:00", "exit_target": 743.70,
+        "exit_stop": 736.30, "sigma_pct": 0.5, "minutes_ahead": 300,
+        "status": "open", "chain": {"expiry": "2026-12-28"},
+    }]}))
+    monkeypatch.setattr(options, "PAPER_FILE", p)
+    return p
+
+
+def test_the_ticket_names_the_bet_already_on_the_table(monkeypatch, tmp_path):
+    """A ticket is an instruction. One that says "buy a PUT" while a PUT is
+    open is telling the trader to double up without saying so."""
+    import json
+
+    from predict import config
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    (tmp_path / "^XSP_20261223_110000.json").write_text(
+        json.dumps(rec(0.20, 0.50, spot=740.0)))
+    monkeypatch.setattr(ticket, "_live_spot", lambda s, f: (740.0, "live"))
+    monkeypatch.setattr(ticket, "_slot_consensus", lambda s, n: {"done": 0})
+    _seed_position(tmp_path, monkeypatch, side="put")
+
+    t = ticket.build("^XSP", NOON, cfg=CFG)
+    assert t["position"]["side"] == "put"
+    assert t["position"]["exit_target"] == 743.70
+    assert t["position"]["exit_stop"] == 736.30
+    assert any("already open" in r for r in t["reasons"])
+
+
+def test_a_ticket_with_no_open_position_has_no_position_field(monkeypatch, tmp_path):
+    from predict import config
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(ticket, "_live_spot", lambda s, f: (740.0, "live"))
+    t = ticket.build("^XSP", NOON, cfg=CFG)
+    assert "position" not in t
+
+
+def test_a_position_past_its_target_is_not_on_the_table(monkeypatch, tmp_path):
+    """A settled position must not veto or qualify a new ticket — that is the
+    same rule _open_position applies to the flip guard, and the ticket has to
+    agree with it."""
+    import json
+
+    from predict import config, options
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(ticket, "_live_spot", lambda s, f: (740.0, "live"))
+    _seed_position(tmp_path, monkeypatch, side="put",
+                   created="2026-12-22T11:00:00",
+                   target="2026-12-22T16:00:00")
+    t = ticket.build("^XSP", NOON, cfg=CFG)
+    assert options.open_position("^XSP", NOON) is None
+    assert "position" not in t
+
+
+def test_the_public_accessor_and_the_flip_guard_see_the_same_position(
+        monkeypatch, tmp_path):
+    """options.open_position is the ticket's window onto _open_position. If
+    the two ever diverge, the ticket reports one bet and evaluate() guards a
+    different one."""
+    from predict import config, options
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    _seed_position(tmp_path, monkeypatch, side="call", strike=741.0)
+    assert options.open_position("^XSP", NOON) == options._open_position(
+        "^XSP", NOON)
+    assert options.open_position("^XSP", NOON)["strike"] == 741.0
+    assert options.open_position("SPY", NOON) is None
+
+
+# --------------------------------------------------- where the spot came from
+
+
+def test_a_repaired_index_feed_is_reported_as_a_daily_close(monkeypatch):
+    """Yahoo does not stream indices intraday. data.fetch_quote repairs the
+    frozen fast_info with the latest DAILY bar and marks it price_source
+    "daily" — and _live_spot used to flatten that to "live", so a day ticket
+    struck off yesterday's close claimed a live quote."""
+    from predict import data
+    monkeypatch.setattr(data, "fetch_quote",
+                        lambda s: {"last_price": 738.11,
+                                   "price_source": "daily"})
+    assert ticket._live_spot("^XSP", 740.0) == (738.11, "daily_close")
+
+
+def test_a_real_live_quote_still_reads_as_live(monkeypatch):
+    from predict import data
+    monkeypatch.setattr(data, "fetch_quote", lambda s: {"last_price": 738.11})
+    assert ticket._live_spot("^XSP", 740.0) == (738.11, "live")
+
+
+def test_a_daily_close_still_triggers_the_stale_thesis_check(monkeypatch,
+                                                           tmp_path):
+    """The drift warning used to be gated on spot_src == "live" alone, so the
+    repaired index feed — the common case for ^XSP — never got it."""
+    import json
+
+    from predict import config
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path)
+    (tmp_path / "^XSP_20261223_110000.json").write_text(
+        json.dumps(rec(0.80, 0.50, spot=700.0)))
+    monkeypatch.setattr(ticket, "_live_spot",
+                        lambda s, f: (740.0, "daily_close"))
+    monkeypatch.setattr(ticket, "_slot_consensus", lambda s, n: {"done": 0})
+    t = ticket.build("^XSP", NOON, cfg=CFG)
+    assert t["spot_source"] == "daily_close"
+    assert any("re-run the analysis" in r for r in t["reasons"])

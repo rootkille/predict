@@ -158,11 +158,35 @@
     content: attr(data-v); position: absolute; bottom: -19px; left: 50%; transform: translateX(-50%);
     font-size: 10px; color: var(--text); font-weight: 700; white-space: nowrap;
   }
-  .meter-labels { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--faint); margin-top: 20px; }
+  /* Off-scale. A price past the max-plausible edge used to be clamped onto it,
+     so the dot sat exactly on the boundary and read as "right at the limit"
+     when the truth is "outside everything the model said was possible" —
+     which is the single most informative thing the meter can show. */
+  .meter-now.out { background: var(--amber); box-shadow: 0 0 0 1.5px var(--amber); }
+  .meter-now.out::after { color: var(--amber); }
+  .meter-now.out.at-lo { transform: translate(-2px, -50%); }
+  .meter-now.out.at-lo::after { left: 0; transform: none; }
+  .meter-now.out.at-hi { transform: translate(calc(-100% + 2px), -50%); }
+  .meter-now.out.at-hi::after { left: 100%; transform: translateX(-100%); }
+  .meter-offscale { font-size: 10.5px; color: var(--amber); font-weight: 700;
+    margin-top: 4px; }
+  .meter-labels { display: flex; justify-content: space-between; gap: 10px;
+    font-size: 10.5px; color: var(--faint); margin-top: 20px; }
+  .meter-labels span:nth-child(2) { text-align: center; }
   .meter-legend { display: flex; gap: 14px; font-size: 10.5px; color: var(--muted); margin-top: 6px; flex-wrap: wrap; }
   .meter-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
 
   .track-delta { display: flex; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+  .tr-pos { margin-top: 14px; padding: 9px 12px; border-radius: 8px;
+    border: 1px solid var(--border-soft); background: var(--panel2);
+    font-size: 12.5px; color: var(--muted); display: flex; gap: 8px 14px;
+    flex-wrap: wrap; align-items: baseline; }
+  .tr-pos b { color: var(--text); }
+  .tr-pos .tag { font-weight: 800; font-size: 10.5px; letter-spacing: .06em;
+    text-transform: uppercase; }
+  .tr-pos.call .tag { color: var(--green); }
+  .tr-pos.put .tag { color: var(--red); }
+  .tr-pos .levels b { font-variant-numeric: tabular-nums; }
   .delta-chip {
     flex: 1; min-width: 120px; background: var(--panel2); border: 1px solid var(--border-soft);
     border-radius: 8px; padding: 8px 12px;
@@ -403,6 +427,8 @@
   .ticket-side .glyph { font-size: 26px; }
   .ticket-what { font-size: 15px; font-weight: 700; color: var(--text); }
   .ticket-what .strike { color: var(--muted); font-weight: 600; }
+  .ticket-what .srcnote { font-size: 11px; font-weight: 600; color: var(--faint); }
+  .ticket-what .srcnote.stale { color: var(--amber); }
   .ticket-prob { margin-left: auto; text-align: right; }
   .ticket-prob .p { font-size: 24px; font-weight: 800; line-height: 1.1; }
   .ticket-prob .l { font-size: 11px; color: var(--muted); text-transform: uppercase;
@@ -427,6 +453,14 @@
   .ticket-block ul { margin: 4px 0 0 16px; }
   .ticket-block li { margin-bottom: 2px; }
   .ticket-age { font-size: 11.5px; color: var(--muted); }
+  .ticket-open { padding: 9px 18px; border-bottom: 1px solid var(--border-soft);
+    background: rgba(217,169,47,.09); font-size: 12.5px; color: var(--amber);
+    display: flex; gap: 14px; flex-wrap: wrap; align-items: baseline; }
+  .ticket-open b { color: var(--text); }
+  .ticket-open .tag { font-weight: 800; letter-spacing: .06em; text-transform: uppercase;
+    font-size: 10.5px; }
+  .ticket-open .same { color: var(--amber); }
+  .ticket-open .flip { color: var(--red); }
 </style>
 </head>
 <body>
@@ -494,6 +528,11 @@
        Everything below this line is context for the decision, not the
        decision. Rendered by renderTicket() from /api/ticket. -->
   <div class="ticket" id="ticket" style="display:none">
+    <!-- The bet already on the table. Shown whenever a paper position is open
+         for this symbol, above the recommendation: a ticket that says "buy a
+         CALL" while a PUT is open is a reversal, and the trader needs to see
+         that before acting on it. -->
+    <div class="ticket-open" id="tk-open" style="display:none"></div>
     <div class="ticket-top">
       <div class="ticket-side" id="tk-side">—</div>
       <div class="ticket-what" id="tk-what"></div>
@@ -540,7 +579,7 @@
             </div>
             <div class="countdown">
               <div class="t" id="tr-count">—</div>
-              <div class="l" id="tr-count-label">to target</div>
+              <div class="l" id="tr-count-label">to grading</div>
             </div>
           </div>
           <div class="progress-wrap">
@@ -550,6 +589,7 @@
           <div class="meter" id="tr-meter" style="display:none">
             <div class="meter-track" id="meter-track"></div>
             <div class="meter-labels"><span id="m-lo"></span><span>max plausible range</span><span id="m-hi"></span></div>
+            <div class="meter-offscale" id="tr-offscale" style="display:none"></div>
             <div class="meter-legend">
               <span><i style="background:rgba(77,163,255,.4)"></i>85% band</span>
               <span><i style="background:var(--accent)"></i>point prediction</span>
@@ -558,6 +598,7 @@
             </div>
           </div>
           <div class="track-delta" id="tr-delta"></div>
+          <div class="tr-pos" id="tr-pos" style="display:none"></div>
           <div id="tr-verdict"></div>
         </div>
       </div>
@@ -694,7 +735,10 @@ function noteAuthState() {
 
 const state = {
   symbol: '^XSP', lastUpdate: null, marketOpen: true, marketState: null,
-  tracking: null, livePollMs: 10000, liveTimer: null, tickTimer: null,
+  // livePollMs and tickTimer used to sit here, declared and never read: the
+  // poll interval is hardcoded in scheduleLive() and nothing ever assigned a
+  // tick timer. Dead state is worse than no state — it reads as a knob.
+  tracking: null, liveTimer: null,
   // hero-follow: while true, the hero panel re-restores whenever the tracker
   // picks up a NEWER record, so hero and tracker never diverge onto different
   // horizons (observed bug: a page loaded pre-open kept yesterday's close
@@ -841,9 +885,14 @@ function renderTracking(t, livePrice) {
   } else if (target) {
     const ms = target - now;
     $('tr-count').textContent = fmtDuration(ms);
-    $('tr-count-label').textContent = 'to target · ' + target.toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
+    // This clock runs to the horizon target, which is when the prediction is
+    // graded — it is NOT the ticket's "out by", which is the session close.
+    // Labelled "to target" alone, a trader reads it as "sell by" and holds
+    // past the deadline the exit plan actually set.
+    $('tr-count-label').textContent = 'to grading · ' + target.toLocaleTimeString('en-US',{hour:'2-digit',minute:'2-digit'});
     $('score-now').style.display = 'none';
   }
+  renderTrackPosition(t);
   if (created && target) {
     const frac = Math.min(1, Math.max(0, (now - created) / (target - created)));
     $('tr-progress').style.width = (frac * 100).toFixed(1) + '%';
@@ -862,9 +911,25 @@ function renderTracking(t, livePrice) {
     if (r85) html += '<div class="meter-band85" style="left:' + pct(r85[0]) + '%;width:' + (pct(r85[1]) - pct(r85[0])) + '%"></div>';
     if (t.previous_close) html += '<div class="meter-mark prevclose" style="left:' + pct(t.previous_close) + '%"></div>';
     if (p.point_prediction) html += '<div class="meter-mark point" style="left:' + pct(p.point_prediction) + '%" data-v="pred ' + fmt(p.point_prediction) + '"></div>';
-    if (px != null) html += '<div class="meter-now" style="left:' + pct(px) + '%" data-v="' + fmt(px) + '"></div>';
+    if (px != null) {
+      const out = px < lo ? 'at-lo' : px > hi ? 'at-hi' : '';
+      html += '<div class="meter-now' + (out ? ' out ' + out : '') +
+        '" style="left:' + pct(px) + '%" data-v="' + fmt(px) + '"></div>';
+    }
     $('meter-track').innerHTML = html;
     $('m-lo').textContent = fmt(lo); $('m-hi').textContent = fmt(hi);
+    const offEl = $('tr-offscale');
+    if (offEl) {
+      // Which edge, and by how much: "outside the range" alone does not tell a
+      // trader whether the model was short or long the move.
+      if (px != null && (px < lo || px > hi)) {
+        const away = px < lo ? lo - px : px - hi;
+        offEl.textContent = '⚠ price is ' + fmt(away) + ' pts ' +
+          (px < lo ? 'BELOW' : 'ABOVE') + ' the max plausible range — outside ' +
+          'everything this model said was possible';
+        offEl.style.display = 'block';
+      } else { offEl.style.display = 'none'; }
+    }
   } else { $('tr-meter').style.display = 'none'; }
 
   // delta chips
@@ -1320,6 +1385,81 @@ async function loadTicket() {
   } catch (e) { /* the ticket is an addition; the page still works without it */ }
 }
 
+/* The open bet, on the tracking card itself. Question 3 of the trading
+   pattern is "when do I sell", and the answer lives on the position, not on
+   the prediction — so it is shown next to the price being watched rather than
+   only up on the ticket. Marked to the live price when one is available. */
+function renderTrackPosition(t) {
+  const el = $('tr-pos');
+  const p = t && t.position;
+  if (!p || !p.side) { el.style.display = 'none'; return; }
+  const side = String(p.side).toUpperCase();
+  el.style.display = 'flex';
+  el.className = 'tr-pos ' + (side === 'CALL' ? 'call' : 'put');
+
+  const bits = [];
+  bits.push('<span class="tag">' + (side === 'CALL' ? '▲' : '▼') +
+    ' holding ' + esc(side) + '</span>');
+  if (p.strike != null)
+    bits.push('<span>' + esc(p.strike) + side[0] + (p.premium != null
+      ? ' @ $' + Number(p.premium).toFixed(2) : '') + '</span>');
+  if (p.exit_target != null && p.exit_stop != null)
+    bits.push('<span class="levels">sell at ≥ <b>' + fmt(p.exit_target) +
+      '</b> · cut at ≤ <b>' + fmt(p.exit_stop) + '</b></span>');
+  if (p.target_et) {
+    const s = String(p.target_et).replace('T', ' ');
+    bits.push('<span>matures ' + esc(s.slice(5, 16)) + '</span>');
+  }
+  bits.push('<span style="flex-basis:100%;color:var(--faint)">The countdown above ' +
+    'runs to grading, not to this exit — sell on the levels, not the clock.</span>');
+  el.innerHTML = bits.join('');
+}
+
+/* The bet already on the table, above the recommendation it qualifies.
+   The backend tracks one open paper position per symbol; a ticket rendered
+   without mentioning it is either telling the trader to double up on a bet
+   they are already in, or telling them to reverse one — and the second case
+   is exactly what the flip guard exists to prevent. Same side and opposite
+   side read differently on purpose. */
+function renderOpenPosition(t, side) {
+  const el = $('tk-open');
+  const p = t && t.position;
+  if (!p || !p.side) { el.style.display = 'none'; return; }
+  el.style.display = 'flex';
+
+  const held = String(p.side).toUpperCase();
+  const glyph = held === 'CALL' ? '▲' : '▼';
+  const bits = [];
+  bits.push('<span class="tag">' + glyph + ' ' + esc(held) + ' already open</span>');
+  if (p.strike != null) bits.push('<span>' + esc(p.strike) + held[0] +
+    (p.expiry ? ' <b>' + esc(p.expiry) + '</b>' : '') + '</span>');
+  if (p.premium != null) bits.push('<span>paid <b>$' + Number(p.premium).toFixed(2) +
+    '</b>/sh' + (p.premium_source && p.premium_source !== 'chain'
+      ? ' <span style="color:var(--faint)">(' + esc(p.premium_source) + ')</span>' : '') + '</span>');
+  const opened = (p.opened_at || p.created_at || '').replace('T', ' ');
+  if (opened) bits.push('<span>opened ' + esc(opened.slice(5, 16)) + '</span>');
+  if (p.exit_target != null || p.exit_stop != null)
+    bits.push('<span>exit plan <b>' + (p.exit_target == null ? '—' : fmt(p.exit_target)) +
+      '</b> take / <b>' + (p.exit_stop == null ? '—' : fmt(p.exit_stop)) + '</b> cut</span>');
+  if (p.target_et) bits.push('<span>matures ' + esc(String(p.target_et).replace('T', ' ').slice(5, 16)) + '</span>');
+
+  let note, cls = '';
+  if (side && side.toUpperCase() === held) {
+    note = 'The ticket below is the same direction as what you hold — treat it as ' +
+           'a hold/roll decision, not a new entry.';
+  } else if (side && side.toUpperCase() !== 'SKIP') {
+    cls = 'flip';
+    note = '⚠ This ticket points the OPPOSITE way to the open ' + esc(held) +
+           '. Only act on it if the day model has turned decisively; a wobble ' +
+           'in P(up) is not a reversal.';
+  } else {
+    note = 'No new direction today — the open position still has an exit plan ' +
+           'running.';
+  }
+  bits.push('<span class="' + cls + '" style="flex-basis:100%">' + note + '</span>');
+  el.innerHTML = bits.join('');
+}
+
 function renderTicket(t) {
   const box = $('ticket');
   if (!t || !t.direction) { box.style.display = 'none'; return; }
@@ -1329,6 +1469,8 @@ function renderTicket(t) {
   const side = d.side;
   box.className = 'ticket ' + (side === 'CALL' ? 'call' : side === 'PUT' ? 'put' : 'skip');
 
+  renderOpenPosition(t, side);
+
   // --- the headline: which side, and what to buy
   const glyph = side === 'CALL' ? '▲' : side === 'PUT' ? '▼' : '⏸';
   $('tk-side').innerHTML = '<span class="glyph">' + glyph + '</span>' +
@@ -1337,7 +1479,21 @@ function renderTicket(t) {
   if (b.action === 'quote')
     what.push(esc(b.expiry || '?') + ' <span class="strike">' + esc(b.strike) +
       (side ? side[0] : '') + '</span>');
-  if (t.spot != null) what.push('<span class="strike">spot ' + fmt(t.spot) + '</span>');
+  if (t.spot != null) {
+    // The source matters more than the digits. Yahoo does not stream indices
+    // intraday, so for ^XSP the "live" print is often the prior daily close —
+    // a day ticket struck off yesterday's price, with the strike and the bid
+    // both derived from it. Say which one it is, next to the number.
+    const srcNote = {
+      live: 'live quote',
+      daily_close: '⚠ last DAILY close — no live index feed',
+      record: '⚠ from the model record, not a live quote',
+      none: 'unknown'
+    }[t.spot_source] || t.spot_source || '';
+    what.push('<span class="strike">spot ' + fmt(t.spot) +
+      (srcNote ? ' <span class="srcnote' + (t.spot_source === 'live' ? '' : ' stale') +
+        '" title="where this price came from">' + srcNote + '</span>' : '') + '</span>');
+  }
   $('tk-what').innerHTML = what.join(' · ');
   $('tk-prob').textContent = d.prob_up == null ? '—' : (d.prob_up * 100).toFixed(0) + '%';
   $('tk-prob-label').textContent = 'P(up) · ' + (d.source || 'no day model');
@@ -1563,6 +1719,19 @@ async function loadCalib() {
     const c = await res.json();
     if (!c || c.n < 1) { $('calib-card').style.display = 'none'; return; }
     const pct = v => v != null ? Math.round(v*100) + '%' : '—';
+    // The backend withholds every rate below three scored samples and sends a
+    // note saying so. Ignoring it rendered a card headed "Tool accuracy
+    // record" with a count and a row of dashes — a record, showing nothing,
+    // with no word about why. Say what the server actually said.
+    if (c.note) {
+      $('calib').innerHTML =
+        '<span class="title">Tool accuracy record</span>' +
+        '<span>scored <b>' + c.n + '</b></span>' +
+        '<span class="hint">' + esc(c.note) + ' — rates stay blank until then; ' +
+        'a number computed on ' + c.n + ' samples would be noise, not a record.</span>';
+      $('calib-card').style.display = 'block';
+      return;
+    }
     $('calib').innerHTML =
       '<span class="title">Tool accuracy record</span>' +
       '<span>scored <b>' + c.n + '</b></span>' +

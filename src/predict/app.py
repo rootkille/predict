@@ -851,6 +851,34 @@ def api_tracking(symbol: str):
         "horizon_minutes": horizon_minutes,
         "prediction": rec.get("prediction"),
         "score": score,
+        # The bet already on the table, with the levels it exits at. The
+        # countdown on this card runs to target_et — the horizon end — which is
+        # NOT the same clock as the ticket's "out by" (that one is the session
+        # close). A trader watching the hero panel needs the exit levels, and
+        # they are stored on the position already, so this costs no network call.
+        "position": _open_position_brief(symbol),
+    }
+
+
+def _open_position_brief(symbol: str) -> dict | None:
+    """The open paper position for symbol, reduced to what the tracking card
+    can show. None-safe: the tracking panel must render with no position."""
+    try:
+        from . import options as options_mod
+        pos = options_mod.open_position(symbol)
+    except Exception:
+        return None
+    if not pos:
+        return None
+    return {
+        "side": pos.get("side"),
+        "strike": pos.get("strike"),
+        "premium": pos.get("premium"),
+        "opened_at": pos.get("opened_at") or pos.get("created_at"),
+        "exit_target": pos.get("exit_target"),
+        "exit_stop": pos.get("exit_stop"),
+        "target_et": pos.get("target_et"),
+        "sigma_pct": pos.get("sigma_pct"),
     }
 
 

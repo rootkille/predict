@@ -116,3 +116,39 @@ def test_tracking_exposes_sigma_and_horizon_minutes(tmp_path, monkeypatch):
     assert out["sigma_pct"] == 0.123
     # 12:48:29 -> 13:00:00 ET = 11.52 min
     assert out["horizon_minutes"] == pytest.approx(11.5, abs=0.1)
+
+
+# ------------------------------------------------- the open bet on the tracker
+
+def test_tracking_carries_the_open_position_and_its_exit_levels(
+        tmp_path, monkeypatch):
+    """The countdown on the tracking card runs to grading, which is NOT the
+    exit deadline. A trader watching that card needs the levels the position
+    actually exits at, and they are already stored on it — no network call."""
+    from predict import analyze as analyze_mod, options
+    _write_rec(tmp_path, monkeypatch)
+    monkeypatch.setattr(analyze_mod.scoring, "load_scorecard", lambda: [])
+    p = tmp_path / "paper_positions.json"
+    # api_tracking takes no `now`, so _open_position compares against the real
+    # clock; a target past it would be settled-and-gone and the assertion
+    # would fail for a reason that has nothing to do with this test.
+    p.write_text(json.dumps({"positions": [{
+        "symbol": "^XSP", "side": "put", "strike": 740.0, "premium": 4.80,
+        "target_et": "2099-01-02T16:00:00", "created_at": "2026-12-23T12:48:29",
+        "opened_at": "2026-12-23T12:50:00", "exit_target": 743.70,
+        "exit_stop": 736.30, "sigma_pct": 0.5, "status": "open"}]}))
+    monkeypatch.setattr(options, "PAPER_FILE", p)
+
+    out = app_mod.api_tracking("^XSP")
+    assert out["position"]["side"] == "put"
+    assert out["position"]["exit_target"] == 743.70
+    assert out["position"]["exit_stop"] == 736.30
+
+
+def test_tracking_without_a_position_says_none_rather_than_failing(
+        tmp_path, monkeypatch):
+    from predict import analyze as analyze_mod, options
+    _write_rec(tmp_path, monkeypatch)
+    monkeypatch.setattr(analyze_mod.scoring, "load_scorecard", lambda: [])
+    monkeypatch.setattr(options, "PAPER_FILE", tmp_path / "absent.json")
+    assert app_mod.api_tracking("^XSP")["position"] is None

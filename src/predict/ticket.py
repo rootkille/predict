@@ -432,13 +432,22 @@ def _live_spot(symbol: str, fallback: float | None) -> tuple[float | None, str]:
     """The price a trade would actually be struck at, right now.
 
     Falls back to the record's spot only when the quote feed is down, and
-    says which one it used so the caller can see the difference."""
+    says which one it used so the caller can see the difference.
+
+    "live" is NOT one thing. data.fetch_quote repairs a frozen index feed by
+    substituting the latest DAILY close (price_source == "daily") — Yahoo does
+    not stream indices intraday, so for ^XSP the "live" print is frequently
+    yesterday's close. A ticket that strikes a contract and sets a bid off
+    that number without saying so is pricing a day trade at a stale price, and
+    the trader has no way to see it. The source is therefore reported, not
+    flattened to "live"."""
     try:
         from . import data as data_mod
         q = data_mod.fetch_quote(symbol) or {}
         last = q.get("last_price")
         if last:
-            return float(last), "live"
+            src = q.get("price_source")
+            return float(last), "daily_close" if src == "daily" else "live"
     except Exception:
         pass
     if fallback:
@@ -472,6 +481,38 @@ def build(symbol: str, now: datetime | None = None,
             "the session has closed — this ticket describes a trade that "
             "cannot be entered today")
 
+    # --- what is already on the table --------------------------------------
+    # A ticket is an instruction to a trader, and an instruction that ignores
+    # the position already open is either a duplicate ("buy a PUT" while a PUT
+    # is open) or a reversal (CALL while a PUT is open) — and evaluate() has a
+    # flip guard whose entire job is to stop wobbly P(up) reads flipping an
+    # open position. The ticket has to report the same thing, or the trader
+    # reads two pages that disagree.
+    try:
+        from . import options as options_mod
+        pos = options_mod.open_position(symbol, now)
+    except Exception:
+        pos = None
+    if pos:
+        t["position"] = {
+            "side": pos.get("side"),
+            "action": pos.get("action"),
+            "strike": pos.get("strike"),
+            "premium": pos.get("premium"),
+            "premium_source": pos.get("premium_source"),
+            "target_et": pos.get("target_et"),
+            "opened_at": pos.get("opened_at"),
+            "exit_target": pos.get("exit_target"),
+            "exit_stop": pos.get("exit_stop"),
+            "expiry": (pos.get("chain") or {}).get("expiry"),
+        }
+        t["reasons"].append(
+            f"a paper {str(pos.get('side') or '?').upper()} "
+            f"{pos.get('strike')} is already open from "
+            f"{(pos.get('created_at') or '?')[11:16] or '?'} ET — this ticket "
+            f"describes a second, separate bet; do not average into it without "
+            f"deciding that first")
+
     rec = _day_record(symbol, now)
     consensus = _slot_consensus(symbol, now)
     d = direction(symbol, rec, consensus, cfg, now)
@@ -499,7 +540,9 @@ def build(symbol: str, now: datetime | None = None,
     t["spot"] = spot
     t["spot_source"] = spot_src
     t["record_spot"] = rec_spot
-    if rec_spot and spot and spot_src == "live":
+    # both "live" and "daily_close" are a price fetched now; only "record" is
+    # the model's own number, and comparing that against itself is meaningless
+    if rec_spot and spot and spot_src in ("live", "daily_close"):
         drift = round((spot - rec_spot) / rec_spot * 100.0, 2)
         t["spot_drift_pct"] = drift
         if abs(drift) >= 0.5:
