@@ -562,6 +562,38 @@ def build(symbol: str, now: datetime | None = None,
     t["bid"] = b
     t["exit"] = exit_plan(d["side"], spot, sigma_pct, b, cfg, now)
 
+    # --- account size and position sizing -----------------------------------
+    # The ticket gives a price but never a quantity, and on a small account the
+    # count is the whole position. Saying it out loud leaves no ambiguity, and
+    # restating the worst case as a share of the account turns "−$165/ct" into
+    # "−$165/ct (83% of account)" so the concentration is visible before the
+    # trade rather than after.
+    #
+    # UNITS, which is the part that is easy to get wrong: bid_x100, limit_x100
+    # and max_loss_x100 are all CENTS PER SHARE (the chain quotes per share).
+    # One contract is CONTRACT_MULT shares, so one contract costs
+    # x100 * CONTRACT_MULT cents, i.e. x100 * CONTRACT_MULT / 100 dollars. At
+    # the standard 100 multiplier that is numerically x100 again, but written
+    # through CONTRACT_MULT it stays right if the multiplier ever changes.
+    try:
+        acct_size = float(settings_mod.load().get("predict", {}).get(
+            "account_size", config.ACCOUNT_SIZE))
+    except Exception:
+        acct_size = config.ACCOUNT_SIZE
+    if acct_size > 0:
+        limit_x100 = b.get("limit_x100") or 0
+        if limit_x100 > 0:
+            cost_per_ct = limit_x100 * CONTRACT_MULT / 100.0
+            # Not clamped to 1: if the account cannot buy a single contract,
+            # the ticket should read "0 contracts", not imply it can.
+            t["qty_affordable"] = int(acct_size / cost_per_ct)
+            # Worst case is the premium plus the round-trip friction, and on a
+            # one-contract account that IS the whole account at risk.
+            max_loss_x100 = t["exit"].get("max_loss_x100") or 0
+            if max_loss_x100 > 0:
+                risk_usd = max_loss_x100 * CONTRACT_MULT / 100.0
+                t["max_loss_pct_of_account"] = round(risk_usd / acct_size * 100)
+
     # --- can this actually be traded? --------------------------------------
     if d["action"] != "SKIP":
         t["reasons"].extend(d["reasons"])
@@ -622,10 +654,19 @@ def ticket_line(t: dict) -> str:
     head = f"{glyph} {t.get('symbol')} — {side}  ({prob}, {d.get('source') or 'no model'})"
 
     if b.get("action") == "quote":
+        # Explicit `is not None`: a zero must survive, because "the account
+        # cannot buy one contract" is worth more than a missing note.
+        qty = t.get("qty_affordable")
+        if qty is None:
+            qty_note = ""
+        elif qty <= 0:
+            qty_note = " · ⚠️ 0 contracts affordable at this price"
+        else:
+            qty_note = f" · {qty} contract{'s' if qty != 1 else ''}"
         line2 = (f"   BID  work a limit at ${b['limit_x100']}/ct "
                  f"(mid ${b['mid_x100']}, {b.get('spread_pct')}% spread) · "
                  f"never above ${b['never_above_x100']} · "
-                 f"{b.get('expiry')} {b.get('strike')}{side[0]}")
+                 f"{b.get('expiry')} {b.get('strike')}{side[0]}{qty_note}")
     else:
         line2 = f"   BID  {b['reasons'][0] if b.get('reasons') else 'no quote'}"
 
@@ -637,10 +678,12 @@ def ticket_line(t: dict) -> str:
             line3 = (f"   EXIT SELL at ${x['tp_value_x100']}/ct when spot ≥ "
                      f"{x['take_profit']} · CUT at ${x['cut_value_x100']}/ct when "
                      f"spot ≤ {x['cut']} · OUT BY {out_by}")
+            acct_note = f" ({t['max_loss_pct_of_account']:.0f}% of account)" \
+                        if t.get("max_loss_pct_of_account") is not None else ""
             line4 = (f"        win ${x['profit_x100']} / lose ${x['loss_x100']} "
                      f"→ {x['reward_risk']}:1 · worst case −${x['max_loss_x100']}/ct "
-                     f"(premium ${x['limit_x100']} + ${x['friction_x100']} friction) "
-                     f"· breakeven {x['breakeven_move']} pts")
+                     f"(premium ${x['limit_x100']} + ${x['friction_x100']} friction)"
+                     f"{acct_note} · breakeven {x['breakeven_move']} pts")
         else:
             # points are known, dollars are not — the contract is unpriced
             line3 = (f"   EXIT at {x['take_profit']} · cut {x['cut']} · "

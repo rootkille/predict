@@ -32,30 +32,32 @@ every public function returns (value, error) and never raises.
 from __future__ import annotations
 
 import json
-import os
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from . import config
 
 # The one and only host. See the safety note above — this is not configurable
 # on purpose.
 PAPER_BASE = "https://paper-api.alpaca.markets"
 
 _TIMEOUT = 15
-# Alpaca rejects a market order on an option that is not in the money and a
-# limit with no price; both surface as a 422 with a message worth showing.
-_KEY_ID_ENV = "ALPACA_KEY_ID"
-_KEY_SECRET_ENV = "ALPACA_SECRET_KEY"
 
 
 # ------------------------------------------------------------------ credentials
+# The .env names live in config.py, which loads .env into the process; this
+# module reads them from there so there is exactly one place that spells them.
 
 def key_id() -> str:
-    return os.environ.get(_KEY_ID_ENV, "").strip()
+    """Reads config.ALPACA_KEY_ID, which .env loads at import. Tests and the
+    probe monkeypatch config, not os.environ, so the credential path is one
+    hop fewer and the redaction still catches whatever lands in an error."""
+    return (config.ALPACA_KEY_ID or "").strip()
 
 
 def key_secret() -> str:
-    return os.environ.get(_KEY_SECRET_ENV, "").strip()
+    return (config.ALPACA_SECRET_KEY or "").strip()
 
 
 def credentials_present() -> bool:

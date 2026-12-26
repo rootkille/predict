@@ -2122,6 +2122,12 @@ async function loadSettings() {
       '<input type="text" value="' + sEsc(pr.default_horizon) + '" style="max-width:130px" ' +
       'onchange="patchSettings({predict:{default_horizon:this.value||\'close\'}}).then(()=>applyDefaultHorizon(this.value||\'close\'))">' +
       '<span class="hint">pre-fills the Analyze bar · close, 30m, 1h, 15:30, tomorrow close…</span></div>' +
+    '<div class="set-row"><label>Account size ($)</label>' +
+      '<input type="number" step="50" min="0" value="' + (pr.account_size ?? 200) + '" style="max-width:110px" ' +
+      'onchange="patchSettings({predict:{account_size:parseFloat(this.value)||0}})">' +
+      '<span class="hint">what the trade ticket sizes against: how many contracts you can ' +
+        'afford, and the worst case as a % of the account. This is your ceiling, not your ' +
+        'broker balance — the ticket never checks either.</span></div>' +
   '</div>' +
   '<div class="set-sec"><h3>Options signals <span class="hint">— CALL/PUT/SKIP verdict on every prediction + paper loop</span></h3>' +
     '<div class="set-row"><label>Enabled</label>' +

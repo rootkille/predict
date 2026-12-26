@@ -590,3 +590,146 @@ def test_a_daily_close_still_triggers_the_stale_thesis_check(monkeypatch,
     t = ticket.build("^XSP", NOON, cfg=CFG)
     assert t["spot_source"] == "daily_close"
     assert any("re-run the analysis" in r for r in t["reasons"])
+
+
+# ------------------------------------------------- account size and position sizing
+
+_SIZING_CFG = {"enabled": True, "call_min_prob": 0.60, "put_max_prob": 0.40,
+               "flip_margin": 0.10, "min_move_pct": 0.15, "max_vix1d": 30.0,
+               "cost_pct": 20.0, "commission_rt_x100": 0.0}
+
+
+def _build_ticket_for_acct(tmp_path, monkeypatch, acct_size):
+    """A full build() against a stubbed chain, for a given account size.
+
+    One call side at 1.60/1.70 gives mid 165, so limit_x100 == 165: cents per
+    share, i.e. $165 per contract. Nothing here is about the trade's economics
+    (commission is zeroed so the cost floor stays out of the way) — it is about
+    what the ticket says about SIZE.
+    """
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from predict import config, ticket, settings, data as data_mod, options
+
+    monkeypatch.setattr(config, "ACCOUNT_SIZE", float(acct_size))
+    monkeypatch.setattr(settings, "SETTINGS_FILE", tmp_path / "settings.json")
+    monkeypatch.setattr(config, "is_trading_day", lambda d: True)
+    monkeypatch.setattr(config, "session_close_min", lambda d: 16 * 60)
+    chain = {"expiry": "2026-12-26", "source": "test",
+             "rows": [{"side": "call", "strike": 743, "bid": 1.60,
+                       "ask": 1.70, "volume": 100}]}
+    monkeypatch.setattr(data_mod, "fetch_chain_slice", lambda sym, spot: chain)
+    monkeypatch.setattr(data_mod, "fetch_quote",
+                        lambda sym: {"last_price": 742.0, "sigma_pct": 0.30})
+    monkeypatch.setattr(options, "open_position", lambda sym, now=None: None)
+
+    def _fake_day_record(sym, n):
+        return {"symbol": "^XSP",
+                "prediction": {"prob_up": 0.65, "confidence": "medium"},
+                "horizon": {"target_et": "2026-12-26T16:00:00-05:00"},
+                "created_at": "2026-12-26T09:00:00",
+                "features": {"spot": 742.0, "horizon_sigma_pct": 0.30},
+                "snapshot_at_analysis": {"spot": 742.0, "sigma_pct": 0.30}}
+    monkeypatch.setattr(ticket, "_day_record", _fake_day_record)
+
+    now = datetime(2026, 12, 26, 10, 0, tzinfo=ZoneInfo("America/New_York"))
+    return ticket.build("^XSP", now=now, cfg=dict(_SIZING_CFG))
+
+
+def test_ticket_shows_affordable_quantity(tmp_path, monkeypatch):
+    """A $200 account and a $165/ct premium: one contract, and the worst case
+    ($175 = premium + friction) is 88% of the account. Both have to reach the
+    rendered line, because on an account this size the count IS the position
+    and the concentration IS the risk."""
+    from predict import ticket
+    t = _build_ticket_for_acct(tmp_path, monkeypatch, 200.0)
+    # limit_x100=165 is CENTS PER SHARE, so one contract costs $165; $200
+    # affords exactly 1. max_loss_x100=175 is likewise per share, so the worst
+    # case is $175 = 87.5% of $200 → 88.
+    assert t["bid"]["limit_x100"] == 165
+    assert t["exit"]["max_loss_x100"] == 175
+    assert t.get("qty_affordable") == 1
+    assert t.get("max_loss_pct_of_account") == 88
+    line = ticket.ticket_line(t)
+    assert "1 contract" in line
+    assert "88% of account" in line
+
+
+def test_ticket_scales_quantity_with_the_account(tmp_path, monkeypatch):
+    """$330 at $165/ct is exactly 2. This is the test that stops the count
+    being hardcoded or clamped: the number has to track the account."""
+    from predict import ticket
+    t = _build_ticket_for_acct(tmp_path, monkeypatch, 330.0)
+    assert t.get("qty_affordable") == 2
+    assert "2 contracts" in ticket.ticket_line(t)
+
+
+def test_ticket_reports_zero_when_nothing_is_affordable(tmp_path, monkeypatch):
+    """A $100 account cannot buy a $165 contract. build() must report 0, not
+    clamp up to 1 — clamping would tell the trader to buy something the
+    account cannot pay for, and the rendered line must say so out loud."""
+    from predict import ticket
+    t = _build_ticket_for_acct(tmp_path, monkeypatch, 100.0)
+    assert t.get("qty_affordable") == 0
+    assert "0 contracts affordable" in ticket.ticket_line(t)
+
+
+def test_ticket_qty_plural_when_affordable():
+    """$500 at $165/ct is 3 contracts, and the line must pluralise. The
+    quantity is stated by build(), so this feeds the renderer the count it
+    would have produced and pins the wording."""
+    from predict import ticket
+    t = {"symbol": "^XSP", "tradable": True, "reasons": [],
+         "direction": {"side": "CALL", "prob_up": 0.65, "source": "model"},
+         "bid": {"action": "quote", "limit_x100": 165, "mid_x100": 160,
+                 "never_above_x100": 175, "spread_pct": 6.1,
+                 "expiry": "2026-12-26", "strike": 743},
+         "exit": {"action": "plan", "limit_x100": 165, "tp_value_x100": 372,
+                  "cut_value_x100": 120, "take_profit": 748, "cut": 739,
+                  "out_by": "16:00", "profit_x100": 207, "loss_x100": 45,
+                  "reward_risk": 4.6, "max_loss_x100": 178, "friction_x100": 13,
+                  "breakeven_move": 1.3},
+         "qty_affordable": int(500.0 / (165 * 100.0 / 100.0))}
+    assert t["qty_affordable"] == 3
+    line = ticket.ticket_line(t)
+    assert "3 contracts" in line
+
+
+def test_ticket_says_so_when_nothing_is_affordable():
+    """A $100 account cannot buy a $165 contract. The ticket must not quietly
+    drop the sizing note and imply it can — it has to say it cannot."""
+    from predict import ticket
+    t = {"symbol": "^XSP", "tradable": False, "reasons": ["no budget"],
+         "direction": {"side": "CALL", "prob_up": 0.65, "source": "model"},
+         "bid": {"action": "quote", "limit_x100": 165, "mid_x100": 160,
+                 "never_above_x100": 175, "spread_pct": 6.1,
+                 "expiry": "2026-12-26", "strike": 743},
+         "exit": {"action": "no_plan", "reasons": ["no bid"]},
+         "qty_affordable": int(100.0 / 165.0)}
+    assert t["qty_affordable"] == 0
+    assert "0 contracts affordable" in ticket.ticket_line(t)
+
+
+def test_max_loss_pct_absent_when_no_quote(monkeypatch):
+    """A SKIP or a missing bid has no limit_x100, so there's no sizing or
+    max-loss to render — and the ticket should omit the notes rather than
+    print "0% of account"."""
+    from predict import config, ticket
+    monkeypatch.setattr(config, "ACCOUNT_SIZE", 200.0)
+    t = {"symbol": "^XSP", "tradable": False, "reasons": ["coin flip"],
+         "direction": {"side": "CALL", "prob_up": 0.50, "source": "model"},
+         "bid": {"action": "no_quote", "reasons": ["no chain"]},
+         "exit": {"action": "no_plan", "reasons": ["no bid"]}}
+    line = ticket.ticket_line(t)
+    assert "% of account" not in line
+    assert "contract" not in line
+
+
+def test_account_size_setting_readable(tmp_path, monkeypatch):
+    """The setting defaults from config but the Settings page can override it
+    without a restart."""
+    from predict import settings
+    p = tmp_path / "settings.json"
+    monkeypatch.setattr(settings, "SETTINGS_FILE", p)
+    settings.save({"predict": {"account_size": 500.0}})
+    assert settings.load()["predict"]["account_size"] == 500.0

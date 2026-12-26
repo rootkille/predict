@@ -20,8 +20,11 @@ from predict import broker, settings
 
 @pytest.fixture
 def creds(monkeypatch):
-    monkeypatch.setenv("ALPACA_KEY_ID", "AKIDTEST1234")
-    monkeypatch.setenv("ALPACA_SECRET_KEY", "s3cr3t-secret-value-9876")
+    """Stub the credentials config would load from .env. broker reads config,
+    not os.environ, so the monkeypatch is on config.ALPACA_KEY_ID."""
+    from predict import config
+    monkeypatch.setattr(config, "ALPACA_KEY_ID", "AKIDTEST1234")
+    monkeypatch.setattr(config, "ALPACA_SECRET_KEY", "s3cr3t-secret-value-9876")
     return {"AKIDTEST1234": True}
 
 
@@ -51,16 +54,14 @@ def _arm(place=True):
 
 # ------------------------------------------------------------------ the host
 
-def test_host_is_a_constant_and_not_overridable(monkeypatch, creds):
+def test_host_is_a_constant_and_not_overridable(creds):
     """The whole safety story rests on this. A live key reaching the live host
     places a REAL order, so 'I meant paper' must not be reachable by
     configuration — not by env, not by settings, not by an argument."""
-    monkeypatch.setenv("ALPACA_BASE_URL", "https://api.alpaca.markets")
-    monkeypatch.setenv("ALPACA_PAPER_URL", "https://api.alpaca.markets")
     assert broker.PAPER_BASE == "https://paper-api.alpaca.markets"
     src = open(broker.__file__).read()
-    # no env lookup may choose the host, and no signature may take one
-    assert "ALPACA_BASE_URL" not in src
+    # no env lookup may choose the host
+    assert "ALPACA_BASE_URL" not in src and "getenv" not in src
     assert "def _http(" in src
     sig = src.split("def _http(")[1].split(")")[0]
     assert "base" not in sig and "host" not in sig and "url" not in sig
@@ -290,8 +291,9 @@ def test_http_error_is_returned_not_raised(creds, monkeypatch):
 
 
 def test_status_when_unconfigured(settings_file, monkeypatch):
-    monkeypatch.delenv("ALPACA_KEY_ID", raising=False)
-    monkeypatch.delenv("ALPACA_SECRET_KEY", raising=False)
+    from predict import config
+    monkeypatch.setattr(config, "ALPACA_KEY_ID", "")
+    monkeypatch.setattr(config, "ALPACA_SECRET_KEY", "")
     st = broker.status()
     assert st["paper_only"] is True
     assert st["base"] == "https://paper-api.alpaca.markets"

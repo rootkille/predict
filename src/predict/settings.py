@@ -27,6 +27,12 @@ DEFAULTS = {
     },
     "predict": {
         "default_horizon": "close",
+        # Account size for position-sizing and risk warnings. The ticket prints
+        # the affordable contract count and the max-loss as a percent of the
+        # account. Overridable from the Settings page without a restart; the
+        # default comes from .env ACCOUNT_SIZE, re-read on every load() — see
+        # _defaults(), because a literal here would freeze it at import.
+        "account_size": config.ACCOUNT_SIZE,
     },
     "server": {
         # Shared secret for the HTTP API. Empty (the default) means no auth:
@@ -78,7 +84,7 @@ DEFAULTS = {
 WRITABLE = {
     "telegram": {"enabled": bool, "bot_token": str,
                  "default_chat_id": str, "dm_chat_id": str},
-    "predict": {"default_horizon": str},
+    "predict": {"default_horizon": str, "account_size": float},
     "server": {"api_token": str},
     "options": {"enabled": bool, "call_min_prob": float, "put_max_prob": float,
                 "flip_margin": float,
@@ -131,6 +137,18 @@ def _apply_patch(cur: dict, patch) -> dict:
     return cur
 
 
+def _defaults() -> dict:
+    """A fresh copy of the defaults, with the live values resolved.
+
+    `account_size` defaults to config.ACCOUNT_SIZE (from .env). A module-level
+    literal would capture it once at import, so a later change to it would never
+    reach the ticket and the .env path would be untestable. Callers still merge
+    the file on top, so a saved value wins over the default."""
+    st = copy.deepcopy(DEFAULTS)
+    st["predict"]["account_size"] = config.ACCOUNT_SIZE
+    return st
+
+
 def load() -> dict:
     """Current settings (defaults merged with the file). Never raises.
 
@@ -139,7 +157,7 @@ def load() -> dict:
     quarantined rather than quietly ignored — otherwise the app runs on
     defaults forever while the file still looks present and correct."""
     raw = atomicio.read_json_or_default(SETTINGS_FILE, {})
-    return _merge(copy.deepcopy(DEFAULTS), raw)
+    return _merge(_defaults(), raw)
 
 
 def save(patch: dict) -> dict:
@@ -150,7 +168,7 @@ def save(patch: dict) -> dict:
     dropped the first's change."""
 
     def _apply(raw) -> dict:
-        return _apply_patch(_merge(copy.deepcopy(DEFAULTS), raw), patch)
+        return _apply_patch(_merge(_defaults(), raw), patch)
 
     return atomicio.update_json(SETTINGS_FILE, _apply, {})
 

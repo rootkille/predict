@@ -17,6 +17,19 @@ TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")      # channel
 TELEGRAM_DM_CHAT_ID = os.environ.get("TELEGRAM_DM_CHAT_ID", "")  # personal alerts
 
+# --- Alpaca PAPER broker (optional; disabled if not configured) ---
+# Credentials from .env; the host is a module constant in broker.py and
+# cannot be overridden — a stray live key must not reach the live endpoint.
+ALPACA_KEY_ID = os.environ.get("ALPACA_KEY_ID", "")
+ALPACA_SECRET_KEY = os.environ.get("ALPACA_SECRET_KEY", "")
+
+# --- Account size (for position-sizing and risk warnings) ---
+# The ticket sizes the trade against this: how many contracts it is affordable,
+# and the worst case restated as a percent of the account. Default 200;
+# override in .env as ACCOUNT_SIZE=500 or from the Settings page. It is the
+# trader's stated ceiling, NOT a broker balance — nothing here queries Alpaca.
+ACCOUNT_SIZE = float(os.environ.get("ACCOUNT_SIZE", "200.0"))
+
 # --- oMLX local LLM ---
 OMLX_BASE_URL = os.environ.get("OMLX_BASE_URL", "http://localhost:18000/v1")
 OMLX_API_KEY = os.environ.get("OMLX_API_KEY", "omlx")
