@@ -42,11 +42,12 @@ def _autorefresh_loop() -> None:
 
 # ---- batch-job scheduler (the container's replacement for the host launchd
 # job + OpenCode automations). The intraday predictions self-schedule via the
-# autorefresh thread above; these three are calendar batch jobs. Each script
+# autorefresh thread above; these four are calendar batch jobs. Each script
 # is standalone and carries its own holiday guard + same-day dedup, so a
 # restart or a double-spawn can never double-post.
 _BATCH_JOBS = {
     "score":  "scripts/score_pass.py",     # grade due predictions, every :00/:30
+    "sync":   "scripts/broker_sync.py",    # mirror ledger -> Alpaca paper, lags score
     "digest": "scripts/daily_digest.py",   # close summary, 16:15 ET Mon-Fri
     "brief":  "scripts/morning_brief.py",  # pre-market brief, 09:00 ET Mon-Fri
 }
@@ -73,21 +74,37 @@ def _fired_key(v) -> str | None:
     return str(v)
 
 
-def scheduler_due(now_et, last: dict) -> list[tuple[str, object]]:
+def scheduler_due(now_et, last: dict, running: dict | None = None) -> list[tuple[str, object]]:
     """Which batch jobs are due at `now_et`, given last-fired markers.
 
     Pure (no I/O, no clock reads beyond the argument) so the schedule is
-    unit-testable. Returns [(job, fired_key), ...]:
+    unit-testable. `running` is the scheduler's in-flight job map, passed in
+    only so `sync` can wait for `score` to exit; it defaults to empty so the
+    schedule stays testable without one.
+
+    Returns [(job, fired_key), ...]:
       score  — every 30-min slot (:00/:30), 24/7; idempotent, grades only
                what is due, so an off-hours run is a cheap no-op
+      sync   — after score has run AND exited for the current slot. Mirroring
+               a ledger score is still writing would copy a half-graded book,
+               so this waits on both the fired-marker and the process exit;
+               either condition alone is wrong (the marker fires sync
+               mid-pass, the exit says nothing about whether this slot's
+               score ever ran). Being a pass behind score is the point: sync
+               reports what the simulation decided, never the reverse.
       digest — 16:15 ET Mon-Fri, at most once per calendar day
       brief  — 09:00 ET Mon-Fri, at most once per calendar day
     """
     due: list[tuple[str, object]] = []
     slot = now_et.replace(minute=0 if now_et.minute < 30 else 30,
                           second=0, microsecond=0)
-    if _fired_key(last.get("score")) != _fired_key(slot):
+    slot_key = _fired_key(slot)
+    if _fired_key(last.get("score")) != slot_key:
         due.append(("score", slot))
+    if (_fired_key(last.get("score")) == slot_key
+            and "score" not in (running or {})
+            and _fired_key(last.get("sync")) != slot_key):
+        due.append(("sync", slot))
     if now_et.weekday() < 5:  # Mon-Fri; holidays handled by the scripts' guard
         if (now_et >= now_et.replace(hour=16, minute=15, second=0, microsecond=0)
                 and _fired_key(last.get("digest")) != _fired_key(now_et.date())):
@@ -114,7 +131,7 @@ def _scheduler_loop() -> None:
     logs = root / "logs"
     logs.mkdir(exist_ok=True)
     print("[scheduler] batch-job thread started — score :00/:30 · "
-          "digest 16:15 · brief 09:00 (ET)", flush=True)
+          "sync after score · digest 16:15 · brief 09:00 (ET)", flush=True)
     # "Which slot has this job already run" used to live in a dict that died
     # with the process. A restart at 09:05 re-ran the 09:00 morning brief and
     # pushed it to Telegram a second time; the digest did the same at 16:20.
@@ -139,7 +156,7 @@ def _scheduler_loop() -> None:
                 if rc != 0:
                     print(f"[scheduler] {job} exited {rc} — see the job log",
                           flush=True)
-            for job, key in scheduler_due(now, last):
+            for job, key in scheduler_due(now, last, running):
                 last[job] = _fired_key(key)     # store the comparable form
                 atomicio.write_json(state_file, last)
                 script = _BATCH_JOBS[job]
@@ -635,6 +652,19 @@ def api_options_reset():
     return {"reset": True}
 
 
+def _last_scheduler_slot(job: str) -> str | None:
+    """The slot a batch job last fired on, as the scheduler persisted it, or
+    None if it has never run. A missing or unreadable state file is "never
+    ran", not an error: the scheduler writes it lazily on the first fire."""
+    from . import atomicio, config
+    st = atomicio.read_json_or_default(
+        config.DATA_DIR.parent / "logs" / "scheduler_state.json", {})
+    if not isinstance(st, dict):
+        return None
+    v = st.get(job)
+    return v if isinstance(v, str) else None
+
+
 @app.get("/api/broker")
 def api_broker():
     """Alpaca PAPER wiring status and, when the switch is on, the live paper
@@ -644,6 +674,11 @@ def api_broker():
     Never returns a key, only its last four."""
     from . import broker
     out = broker.status()
+    # When the scheduled mirror last ran, so the Settings page can answer "is
+    # it actually doing anything" without anyone opening a log. The scheduler
+    # persists its own fired-markers, so this is a read, not a new write path
+    # from a subprocess.
+    out["auto_sync"] = _last_scheduler_slot("sync")
     if out["enabled"]:
         acct, err = broker.account()
         out["account"] = None if err else {

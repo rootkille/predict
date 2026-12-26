@@ -152,3 +152,40 @@ def test_tracking_without_a_position_says_none_rather_than_failing(
     monkeypatch.setattr(analyze_mod.scoring, "load_scorecard", lambda: [])
     monkeypatch.setattr(options, "PAPER_FILE", tmp_path / "absent.json")
     assert app_mod.api_tracking("^XSP")["position"] is None
+
+
+def test_no_helper_is_registered_as_a_route():
+    """A private function sitting under an @app.get decorator is an endpoint
+    FastAPI will demand query parameters for — the route stops working and the
+    breakage is a 422 on a page that used to load.
+
+    This happened: a helper was inserted between @app.get("/api/broker") and
+    its function, so /api/broker became that helper and returned
+    {"detail":[{"loc":["query","job"],"msg":"Field required"}]}. Every caller
+    of the helper still passed its own tests, because none of them went through
+    the route.
+
+    Read from the AST rather than the source text so the check survives
+    reformatting, and asserted over the whole module so the next orphaned
+    helper is caught the same way."""
+    import ast
+    from predict import app as app_mod
+
+    ROUTE_DECORATORS = {"get", "post", "put", "delete", "patch", "head",
+                        "options", "websocket"}
+    handlers = []
+    for node in ast.walk(ast.parse(open(app_mod.__file__).read())):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for dec in node.decorator_list:
+            # @app.get("/path") and friends — but not @app.middleware("http"),
+            # which is a wrapper and is meant to be a private function
+            if (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute)
+                    and isinstance(dec.func.value, ast.Name)
+                    and dec.func.value.id == "app"
+                    and dec.func.attr in ROUTE_DECORATORS):
+                handlers.append(node.name)
+
+    assert handlers, "no routes found — the parser or the decorator shape changed"
+    private = [n for n in handlers if n.startswith("_")]
+    assert not private, f"private helpers registered as routes: {private}"

@@ -9,7 +9,10 @@ rather than the wire format:
   * reads and writes are switched separately, and both default off;
   * every public function returns (value, error) and never raises.
 """
+import importlib.util
 import json
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -408,3 +411,110 @@ def test_sync_reports_a_contract_it_cannot_resolve(ledger, creds,
     assert out["ran"] is True and out["opened"] == []
     assert out["errors"] and "404" in out["errors"][0]
     assert options._paper_load()["positions"][0].get("broker_order") is None
+
+
+# ------------------------------------------------- the scheduled mirror job
+# scripts/broker_sync.py is the scheduler's only write path to Alpaca, so it
+# gets the same scrutiny as the endpoint: it must refuse when unarmed, report
+# what it did, and never raise into the scheduler.
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture
+def broker_sync_job():
+    """Import scripts/broker_sync.py fresh — it is not a package module."""
+    path = ROOT / "scripts" / "broker_sync.py"
+    spec = importlib.util.spec_from_file_location("broker_sync_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_the_job_is_registered_as_a_batch_job():
+    """A script nothing schedules is dead code. The scheduler spawns by key, so
+    the key and the path have to agree."""
+    from predict.app import _BATCH_JOBS
+    assert _BATCH_JOBS["sync"] == "scripts/broker_sync.py"
+    assert (ROOT / _BATCH_JOBS["sync"]).exists()
+
+
+def test_the_job_refuses_and_exits_clean_when_unarmed(broker_sync_job, ledger,
+                                                      settings_file, creds,
+                                                      monkeypatch, capsys):
+    """The default state. Off-switch must be a quiet logged skip, not an error
+    and not a nonzero exit — a nonzero exit makes the scheduler print a failure
+    for a configuration the trader chose."""
+    atomicio.write_json(ledger, {"positions": [_pos()]})
+    _arm(place=False)
+    assert broker_sync_job.main() == 0
+    out = capsys.readouterr().out
+    assert "skipped" in out and "order placement is off" in out
+
+
+def test_the_job_reports_what_it_mirrored(broker_sync_job, ledger,
+                                          settings_file, creds, monkeypatch,
+                                          capsys):
+    _contract(monkeypatch)
+    atomicio.write_json(ledger, {"positions": [_pos()]})
+    _arm(place=True)
+    assert broker_sync_job.main() == 0
+    out = capsys.readouterr().out
+    assert "worked 1" in out
+
+
+def test_the_job_is_quiet_when_there_is_nothing_to_mirror(broker_sync_job,
+                                                          ledger,
+                                                          settings_file, creds,
+                                                          monkeypatch, capsys):
+    """An empty ledger is the normal case most runs, so the line has to say
+    that rather than print an empty result."""
+    _contract(monkeypatch)
+    atomicio.write_json(ledger, {"positions": []})
+    _arm(place=True)
+    assert broker_sync_job.main() == 0
+    assert "nothing to do" in capsys.readouterr().out
+
+
+def test_the_job_survives_a_crash_and_exits_zero(broker_sync_job, ledger,
+                                                 settings_file, creds,
+                                                 monkeypatch, capsys):
+    """The scheduler treats a nonzero exit as a broken job and logs a failure.
+    A broker-side exception must not look like that, and must not kill the
+    thread either — it is reported and exits 0."""
+    monkeypatch.setattr(options, "broker_sync",
+                        lambda qty=1: (_ for _ in ()).throw(RuntimeError("boom")))
+    _arm(place=True)
+    assert broker_sync_job.main() == 0
+    out = capsys.readouterr().out
+    assert "FAILED" in out and "boom" in out
+
+
+def test_the_status_endpoint_exposes_when_the_mirror_last_ran(tmp_path,
+                                                              monkeypatch):
+    """Without this the only way to know the scheduled mirror is alive is to
+    open a log file, which is how a dead sync goes unnoticed."""
+    from predict import config
+    from predict.app import _last_scheduler_slot
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "predictions")
+    state = tmp_path / "logs" / "scheduler_state.json"
+    # the scheduler writes its markers lazily, so before the first fire the
+    # file is absent and the answer is "never ran", not an error
+    assert _last_scheduler_slot("sync") is None
+    atomicio.write_json(state, {"score": "2026-12-28T10:00:00",
+                                "sync": "2026-12-28T10:30:00"})
+    # and once written, the marker is readable through the same path the app uses
+    assert _last_scheduler_slot("sync") == "2026-12-28T10:30:00"
+
+
+def test_a_malformed_state_file_reads_as_never_ran(tmp_path, monkeypatch):
+    """A truncated state file must not make the status endpoint 500 — the
+    scheduler writes it on every tick, so a kill mid-write is possible."""
+    from predict import config
+    from predict.app import _last_scheduler_slot
+    monkeypatch.setattr(config, "DATA_DIR", tmp_path / "predictions")
+    state = tmp_path / "logs" / "scheduler_state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text('{"sync": 12345}')          # not the string form
+    assert _last_scheduler_slot("sync") is None

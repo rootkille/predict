@@ -64,3 +64,72 @@ def test_weekend_runs_score_but_not_digest_or_brief():
     due = dict(scheduler_due(_t(2026, 12, 26, 16, 30), {}))
     assert "score" in due
     assert "digest" not in due and "brief" not in due
+
+
+# ------------------------------------------------------- the broker mirror job
+
+def test_sync_does_not_run_before_score_has():
+    """The mirror copies the ledger score just graded. On the first tick of a
+    slot — the one that spawns score — there is nothing new to mirror, and
+    running anyway would race the pass that is writing it."""
+    due = dict(scheduler_due(_t(2026, 12, 28, 10, 5), {}))
+    assert "score" in due
+    assert "sync" not in due
+
+
+def test_sync_runs_once_score_has_fired_and_exited():
+    """Score fired for the 10:00 slot and the process is gone: the mirror is
+    now due for that same slot."""
+    last = {"score": _t(2026, 12, 28, 10, 0)}
+    due = dict(scheduler_due(_t(2026, 12, 28, 10, 5), last))
+    assert "sync" in due
+    assert due["sync"] == _t(2026, 12, 28, 10, 0)
+
+
+def test_sync_waits_while_score_is_still_running():
+    """The fired-marker alone is not enough: score is marked before it is
+    spawned, so a tick 30s later would otherwise mirror a half-graded book."""
+    last = {"score": _t(2026, 12, 28, 10, 0)}
+    assert "sync" not in dict(
+        scheduler_due(_t(2026, 12, 28, 10, 1), last, {"score": object()}))
+    # and once it exits, the mirror is due
+    assert "sync" in dict(
+        scheduler_due(_t(2026, 12, 28, 10, 1), last, {}))
+
+
+def test_sync_fires_at_most_once_per_slot():
+    """Idempotent downstream, but re-spawning every 30s tick would still hammer
+    the Alpaca API and fill the log with no-op lines."""
+    last = {"score": _t(2026, 12, 28, 10, 0),
+            "sync": _t(2026, 12, 28, 10, 0)}
+    assert "sync" not in dict(scheduler_due(_t(2026, 12, 28, 10, 20), last))
+    # the next slot opens a new mirror
+    assert "sync" in dict(
+        scheduler_due(_t(2026, 12, 28, 10, 31),
+                      {**last, "score": _t(2026, 12, 28, 10, 30)}))
+
+
+def test_sync_runs_on_a_weekend_too():
+    """Score ticks 24/7 and so does the mirror — both are idempotent no-ops
+    off-hours, and gating the mirror on the trading calendar would mean the
+    first weekday pass has stale state to catch up on."""
+    due = dict(scheduler_due(_t(2026, 12, 26, 10, 5),
+                             {"score": _t(2026, 12, 26, 10, 0)}))
+    assert "sync" in due
+    assert "digest" not in due and "brief" not in due
+
+
+def test_the_loop_hands_the_running_map_to_the_due_check():
+    """Pins the WIRING, not the behaviour: every test above calls
+    scheduler_due() directly and passes its own running map, so none of them
+    would notice the loop forgetting to pass one. A loop that passed none would
+    make sync fire while score is still writing the ledger — the exact race
+    test_sync_waits_while_score_is_still_running guards against in isolation.
+
+    This is a source assertion because _scheduler_loop is a 30s-sleep thread
+    with no seam to drive; it proves the argument is passed, nothing about what
+    happens to it."""
+    import inspect
+    from predict import app
+    src = inspect.getsource(app._scheduler_loop)
+    assert "scheduler_due(now, last, running)" in src

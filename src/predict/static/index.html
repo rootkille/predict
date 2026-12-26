@@ -2168,7 +2168,9 @@ async function loadSettings() {
     '<div class="set-row"><label>Alpaca paper — orders</label>' +
       '<input type="checkbox" ' + (br.place_orders ? 'checked' : '') + ' onchange="patchSettings({broker:{place_orders:this.checked}})">' +
       '<button class="set-btn" onclick="syncBroker()">sync ledger now</button>' +
-      '<span class="hint" id="broker-sync-note">second, separate switch. With both on, “sync ledger now” works a limit for every open paper position and flattens every closed one on the PAPER account. The simulation stays the source of truth — the broker mirrors it, so a rejected fill never changes what is being graded</span></div>' +
+      '<span class="hint" id="broker-sync-note">second, separate switch. With both on, “sync ledger now” works a limit for every open paper position and flattens every closed one on the PAPER account. The simulation stays the source of truth — the broker mirrors it, so a rejected fill never changes what is being graded' +
+        (br.auto_sync ? '<br>scheduled mirror runs after each scoring pass · last ran <b>' + sEsc(br.auto_sync) + '</b>'
+                      : '<br>scheduled mirror has not run yet') + '</span></div>' +
     '<div class="set-row"><label>Paper loop</label>' +
       '<span class="hint" style="flex:1">' +
         (ops.closed ? 'closed ' + ops.closed + ' · W/R ' + (ops.win_rate != null ? Math.round(ops.win_rate*100) + '%' : '—') +
