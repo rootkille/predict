@@ -58,9 +58,13 @@ EVIDENCE = [
     },
     {
         "claim": "The direction call is not calibrated to this account",
-        "detail": "The 0.60/0.40 verdict thresholds are shipped defaults. "
-                  "They have never been fitted against this account's own "
-                  "recorded calls.",
+        "detail": "The 0.60/0.40 verdict thresholds are shipped defaults, and "
+                  "fitting them against this account's own calls was attempted "
+                  "on 2026-12-28 and could not produce an answer: 1400 of "
+                  "9041 candidate pairs tied at a perfect score, because every "
+                  "call above P(up) 0.56 landed on one of two trending days. "
+                  "Leave-one-day-out drops the verdict sample from 15 records "
+                  "to 1. The defaults stand until the sample spans more days.",
         "source": "settings.json -> options",
     },
 ]

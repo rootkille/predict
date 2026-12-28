@@ -214,6 +214,66 @@ def _lean_delta(rec: dict, sig: dict) -> tuple[float, str]:
 
 # ---------------------------------------------------------------- scoring
 
+def verdict_fields(prob_up, spot, actual) -> dict:
+    """The verdict the CALL/PUT gate WOULD have issued, graded on the outcome.
+
+    call_min_prob / put_max_prob govern a CALL-or-PUT decision, and until this
+    existed nothing recorded what that decision was: score_record graded
+    prediction["direction"], the point forecast's SIGN, and never read prob_up.
+    The scorecard therefore could not answer the only question the thresholds
+    are fitted against.
+
+    That mattered. Sweeping the two thresholds across the 27 graded records on
+    2026-12-28, 1400 of 2116 pairs tied at a perfect score — every record above
+    P(up) 0.62 went up, every record below 0.55 went down or flat. Perfect
+    separation over two trending days leaves the likelihood with no interior
+    maximum to find: there was nothing to fit, and the scorecard as it stood
+    could not have shown that.
+
+    Shared by score_record and by the backfill in score_all, so the two cannot
+    drift into grading the same record two ways.
+
+    The thresholds are read NOW and cannot be recovered from a prediction
+    record, which stores no verdict — so the pair actually used is returned
+    beside the verdict. Each entry stays self-describing, and changing a
+    threshold later does not silently reinterpret history.
+
+    Graded on the RAW sign, not the ±0.05% deadband direction_hit uses: a CALL
+    bought into a flat tape still loses its premium, so "flat" is not a win
+    here, and the raw sign is the cleaner target for the question the thresholds
+    are fitted against — whether P(up) is associated with up. The move is stored
+    so a cost-based regrade is possible later without re-scoring.
+    """
+    if prob_up is None or not spot or not actual:
+        return {}
+    try:
+        from . import options as _opt
+        _cfg = _opt._cfg()
+        cm, pm = float(_cfg["call_min_prob"]), float(_cfg["put_max_prob"])
+        side = ("CALL" if float(prob_up) >= cm
+                else "PUT" if float(prob_up) <= pm else "SKIP")
+        out = {"verdict": side, "verdict_thresholds": [cm, pm]}
+        # The move is stored for EVERY record, including a SKIP, because it does
+        # not depend on the thresholds — and without it the fit is circular. A
+        # sweep over candidate thresholds could otherwise only re-grade records
+        # that already got a verdict under the shipped pair, so it could never
+        # see what a DIFFERENT threshold would have done with the records that
+        # were skipped. That is exactly the counterfactual a threshold is fitted
+        # against. (Found 2026-12-28: the first version stored the move only for
+        # non-SKIP, and the sweep it was written for returned 598 tied pairs and
+        # a nonsense optimum at put_max 0.95 — "PUT almost always" — because it
+        # had 15 records to choose from instead of 27.)
+        move_pct = (float(actual) / float(spot) - 1.0) * 100.0
+        out["verdict_move_pct"] = round(move_pct, 3)
+        if side == "SKIP":
+            return out
+        up = move_pct > 0
+        out["verdict_hit"] = bool(up if side == "CALL" else not up)
+        return out
+    except Exception:
+        return {}  # degraded, not fatal: the grade itself still lands
+
+
 def score_record(rec: dict) -> dict | None:
     """Score one stored prediction record. Returns score dict or None if not yet due."""
     hz = rec.get("horizon", {})
@@ -328,6 +388,10 @@ def score_record(rec: dict) -> dict | None:
             score["brier_raw"] = round((float(raw_p) - actual_up) ** 2, 4)
             score["alpha_used"] = (rec.get("prob_stabilization") or {}).get("alpha")
 
+    # see verdict_fields: grades the CALL/PUT gate itself, which nothing above
+    # reads — direction_hit grades the point forecast's sign
+    score.update(verdict_fields(prob_up, spot, actual))
+
     return score
 
 
@@ -410,6 +474,30 @@ def score_all() -> list[dict]:
             entry.pop("_prob_up", None)
             entry.pop("_pred_sigma_pct", None)
 
+        # backfill: grades recorded BEFORE verdict_fields existed carry no
+        # verdict, and they are never re-scored — score_all skips anything in
+        # scored_keys. Without this the measurement would apply only to future
+        # grades, and the records already on disk would stay unfittable.
+        # prob_up lives on the prediction record, not the entry, so the join
+        # here is the only way to recover it.
+        #
+        # Fills MISSING fields rather than requiring the whole verdict to be
+        # absent. An entry already carrying a verdict keeps it — the pair it was
+        # graded under is part of the record — but a field that is simply not
+        # there yet (a SKIP written before the move was stored for skips, say)
+        # is filled in. The move does not depend on the thresholds, so filling
+        # it cannot reinterpret anything.
+        if entry is not None:
+            vf = verdict_fields((rec.get("prediction") or {}).get("prob_up"),
+                                entry.get("spot_at_analysis"),
+                                entry.get("actual"))
+            missing = {k: v for k, v in vf.items() if k not in entry}
+            if missing:
+                entry.update(missing)
+                # without this flag nothing triggers the persist, so the fields
+                # never reach the file and the next pass redoes the work
+                backfilled = True
+
         if key in scored_keys or (sym_tgt in legacy_keys and not any(
                 e.get("created_at") and (e.get("symbol"), e.get("target_et")) == sym_tgt
                 for e in existing)):
@@ -465,6 +553,12 @@ def score_all() -> list[dict]:
     return results
 
 
+# Fields a backfill may add to an entry that is already on disk. Filled in only
+# when missing, so a field another pass landed is never rewritten.
+_BACKFILL_FIELDS = ("self_healing", "verdict", "verdict_thresholds",
+                    "verdict_hit", "verdict_move_pct", "pre_reset")
+
+
 def _persist_scorecard(mine: list) -> None:
     """Merge our grades into the on-disk scorecard, under the lock.
 
@@ -492,21 +586,24 @@ def _persist_scorecard(mine: list) -> None:
             k = (e.get("symbol"), e.get("target_et"), e.get("created_at"))
             if k in seen:
                 # A grade already on disk is never overwritten — that is the
-                # race fix above, and it stays. But the self-healing BACKFILL
-                # edits an existing entry in place, and skipping the key meant
-                # that edit was persisted as nothing at all: score_all set
-                # entry["self_healing"], flagged backfilled, and the merge then
-                # dropped the entry because its key was already present. The
-                # backfill has therefore never reached the file. Fill in only a
-                # MISSING field on the entry the merge re-read, which cannot
-                # erase a grade another pass landed.
-                if not e.get("self_healing"):
+                # race fix above, and it stays. But the BACKFILLS edit an
+                # existing entry in place, and skipping the key meant those
+                # edits were persisted as nothing at all: score_all set the
+                # field, flagged backfilled, and the merge then dropped the
+                # entry because its key was already present. The backfill had
+                # therefore never reached the file. Fill in only MISSING fields
+                # on the entry the merge re-read, which cannot erase a grade
+                # another pass landed.
+                if not (e.get("self_healing") or e.get("verdict")):
                     continue
                 for c in cur:
-                    if (isinstance(c, dict) and "self_healing" not in c
+                    if not (isinstance(c, dict)
                             and (c.get("symbol"), c.get("target_et"),
                                  c.get("created_at")) == k):
-                        c["self_healing"] = e["self_healing"]
+                        continue
+                    for field in _BACKFILL_FIELDS:
+                        if field not in c and field in e:
+                            c[field] = e[field]
                 continue
             seen.add(k)
             cur.append(e)
@@ -560,6 +657,46 @@ def calibration_stats(min_samples: int = 3) -> dict:
     briers = [e["brier"] for e in entries if "brier" in e]
     brier = round(sum(briers) / len(briers), 3) if briers else None
 
+    # Verdict accuracy — the number the CALL/PUT thresholds are fitted against.
+    #
+    # Only entries graded under the pair in force NOW are pooled. An entry
+    # carrying a different pair is one threshold's record being scored against
+    # another's, which is worse than omitting it; those are counted as `stale`
+    # rather than dropped silently. `days` is reported beside `n` on purpose:
+    # 15 verdicts landing on one trending day is not a sample of 15, and the
+    # 2026-12-28 sweep that motivated this block was fooled by exactly that.
+    vstats: dict[str, dict] = {}
+    stale = 0
+    try:
+        from . import options as _opt
+        _cur = (_opt._cfg()["call_min_prob"], _opt._cfg()["put_max_prob"])
+        _cur = (float(_cur[0]), float(_cur[1]))
+    except Exception:
+        _cur = None
+    for e in entries:
+        side = e.get("verdict")
+        if side in (None, "SKIP") or "verdict_hit" not in e:
+            continue
+        pair = e.get("verdict_thresholds")
+        if _cur is None or not isinstance(pair, (list, tuple)) or len(pair) != 2 \
+                or (float(pair[0]), float(pair[1])) != _cur:
+            stale += 1
+            continue
+        d = vstats.setdefault(side, {"n": 0, "hit": 0, "days": set()})
+        d["n"] += 1
+        d["hit"] += 1 if e["verdict_hit"] else 0
+        day = (e.get("target_et") or "")[:10]
+        if day:
+            d["days"].add(day)
+    verdict = {}
+    for side, d in vstats.items():
+        verdict[side] = {"n": d["n"], "hit": d["hit"],
+                         "accuracy": round(d["hit"] / d["n"], 3),
+                         "days": len(d["days"])}
+    if verdict:
+        verdict["_thresholds"] = list(_cur)
+        verdict["_stale"] = stale
+
     # suggested corrections
     hints = []
     if in85 is not None and n85 >= 5:
@@ -585,6 +722,7 @@ def calibration_stats(min_samples: int = 3) -> dict:
         "maxrange_hit_rate": in_max,
         "point_hit_rate_0.5pct": point_hit,
         "mean_brier": brier,
+        "verdict": verdict or None,
         "correction_hints": hints,
         "recent": entries[-5:],
         "trend": _trend(entries),
