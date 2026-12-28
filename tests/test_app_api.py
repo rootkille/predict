@@ -189,3 +189,42 @@ def test_no_helper_is_registered_as_a_route():
     assert handlers, "no routes found — the parser or the decorator shape changed"
     private = [n for n in handlers if n.startswith("_")]
     assert not private, f"private helpers registered as routes: {private}"
+
+
+def test_every_writable_section_reaches_the_patch_model(tmp_path, monkeypatch):
+    """settings.WRITABLE is the whitelist. The PATCH model used to be a second
+    copy of it, and the copies drifted: `server` and `broker` were in WRITABLE
+    but not in the model, so PATCH /api/settings answered 200 and threw the
+    change away. The Settings page showed an API-token field and two Alpaca
+    switches that did nothing — and the token one is the dangerous direction,
+    because a trader who set it would believe the API was locked when it was
+    not.
+
+    Driven through the real endpoint rather than the model, so what is asserted
+    is that a posted change lands on disk."""
+    from predict import app as app_mod, settings
+
+    monkeypatch.setattr(settings, "SETTINGS_FILE", tmp_path / "settings.json")
+    settings.save({})                      # seed the file from the defaults
+
+    for section, keys in settings.WRITABLE.items():
+        key = next(iter(keys))             # one representative key per section
+        payload = {section: {key: _probe_value(keys[key])}}
+        resp = app_mod.api_settings_patch(app_mod.SettingsPatch(**payload))
+        landed = settings.load()[section][key]
+        assert landed == _probe_value(keys[key]), (
+            f"{section}.{key} was posted and silently dropped — the PATCH model "
+            f"does not accept {section!r} (got {landed!r})")
+
+
+def _probe_value(typ):
+    """A value of the right type that is visibly different from the default."""
+    if typ is bool:
+        return True
+    if typ is float:
+        return 1234.5
+    if typ is int:
+        return 4321
+    if typ is str:
+        return "probe"
+    return object()

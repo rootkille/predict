@@ -10,7 +10,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from . import analyze as analyze_mod
 from . import config
@@ -300,9 +300,21 @@ class WatchlistRequest(BaseModel):
 
 
 class SettingsPatch(BaseModel):
-    telegram: dict | None = None
-    predict: dict | None = None
-    options: dict | None = None
+    """Any settings section, filtered downstream by settings.WRITABLE.
+
+    This used to name the sections it accepted, which made it a second copy of
+    settings.WRITABLE — and the two drifted: `server` and `broker` were missing
+    here while present in WRITABLE, so the API-token field and both Alpaca
+    switches posted a 200 and were silently discarded. The UI showed checkboxes
+    that did nothing, and a trader who set an API token there would have
+    believed the API was locked when it was not.
+
+    extra="allow" ends the duplication instead of re-syncing the list: the
+    whitelist lives in exactly one place, settings.WRITABLE, which also
+    type-checks every key. Unknown sections and keys still reach save() and are
+    dropped there, so nothing gains access by being sent."""
+
+    model_config = ConfigDict(extra="allow")
 
 
 class TelegramTestRequest(BaseModel):
