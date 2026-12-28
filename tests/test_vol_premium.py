@@ -177,6 +177,65 @@ def test_a_day_without_a_vol_figure_is_skipped_not_guessed(vp):
 
 # ---------------------------------------------------------------- the ratio
 
+def test_the_pays_column_agrees_with_what_the_trade_earns(vp):
+    """The column that decides the question, pinned against the P&L it explains.
+
+    A straddle settles at intrinsic value, so it collects the MEAN ABSOLUTE
+    move, while rms/implied compares a root mean square to a sigma. For a normal
+    those agree; they do not agree on fat tails. This builds a set whose moves
+    are big enough to beat 0.7979 x sigma and checks that `pays` goes positive
+    and the mean P&L goes positive together.
+    """
+    phi0 = 1.0 / math.sqrt(2.0 * math.pi)
+    implied = 0.01
+    breakeven = 2.0 * phi0 * implied          # 0.007979
+
+    def line(move: float, cost: float) -> str:
+        rows = [{"date": None, "move": move, "implied": implied, "cost": cost,
+                 "gross": move - cost, "v_change": None, "v_level": 15.0}
+                for _ in range(50)]
+        return vp.summarize("x", rows, 0.0)
+
+    def pays_of(line: str) -> float:
+        return float(re.search(r"pays\s+([+-]?\d+\.\d+)pp", line).group(1))
+
+    rich = line(breakeven * 1.5, breakeven)
+    poor = line(breakeven * 0.5, breakeven)
+    assert pays_of(rich) > 0
+    assert pays_of(poor) < 0
+    # and it tracks the P&L sign, which is the point of printing it
+    assert "mean " in rich and float(re.search(r"mean\s+([+-]?\d+\.\d+)", rich).group(1)) > 0
+    assert float(re.search(r"mean\s+([+-]?\d+\.\d+)", poor).group(1)) < 0
+
+
+def test_rms_above_sigma_does_not_imply_a_profit(vp):
+    """THE KURTOSIS ILLUSION, which is why the pays column exists.
+
+    VIX1D overnight over 36 years reads rms/implied 1.046 — implied vol looks
+    like it UNDER-prices sigma by 4.6% — while the straddle loses $384 a trade.
+    Both are true. Daily moves have excess kurtosis of about +8, and fat tails
+    pull E|move|/rms below the normal's 0.798, so a set can have rms above sigma
+    and still collect less than a fair straddle costs.
+
+    Built here as a few huge outliers around a small core: rms is dominated by
+    the outliers, the mean absolute move is not.
+    """
+    implied = 0.01
+    rows = []
+    for i in range(90):
+        move = 0.004 if i < 87 else 0.12       # 3 huge days out of 90
+        rows.append({"date": None, "move": move, "implied": implied,
+                     "cost": 0.0, "gross": move, "v_change": None, "v_level": 15.0})
+    rms = math.sqrt(sum(r["move"] ** 2 for r in rows) / len(rows))
+    e_abs = sum(r["move"] for r in rows) / len(rows)
+    assert rms > implied                        # sigma looks under-priced...
+    assert e_abs < 2 * (1 / math.sqrt(2 * math.pi)) * implied   # ...but the payoff loses
+    line = vp.summarize("x", rows, 0.0)
+    ratio = float(re.search(r"rms/implied\s+(\d+\.\d+)", line).group(1))
+    assert ratio > 2.0, f"the outliers should dominate rms, got {ratio}"
+    assert float(re.search(r"pays\s+([+-]?\d+\.\d+)pp", line).group(1)) < 0
+
+
 def test_the_report_charges_the_friction(vp):
     """The friction is what separates a vol view from a free one, and it is
     applied in exactly one place — the net figure summarize() prints. If it were
@@ -206,18 +265,43 @@ def test_the_realized_ratio_is_on_a_sigma_scale(vp):
     has to come back at 1.0, and the mean-absolute version would come back at
     0.8 and read as a 20% premium that is only sqrt(2/pi).
     """
-    rows = []
-    for i in range(400):
-        # a move of exactly one implied sigma, alternating sign so the mean is 0
-        # and the RMS is the sigma itself
-        sign = 1.0 if i % 2 == 0 else -1.0
-        rows.append({"date": date(2026, 1, 5), "move": 0.01 * sign,
-                     "implied": 0.01, "cost": 0.0, "gross": 0.0,
-                     "v_change": 0.0, "v_level": 15.0})
+    # Moves are ABSOLUTE, as build() produces them. Two magnitudes rather than
+    # one, so that the mean absolute move and the root mean square differ and
+    # the assertion below can tell the two apart.
+    rows = [{"date": date(2026, 1, 5), "move": 0.01 if i < 200 else 0.03,
+             "implied": 0.0, "cost": 0.0, "gross": 0.0,
+             "v_change": 0.0, "v_level": 15.0} for i in range(400)]
     rms = math.sqrt(sum(r["move"] ** 2 for r in rows) / len(rows))
     mean_abs = sum(r["move"] for r in rows) / len(rows)
-    assert rms == pytest.approx(0.01)                 # the sigma-scale quantity
-    assert abs(mean_abs) < 1e-12                      # and it carries no signal
+    assert rms > mean_abs                             # 0.0224 against 0.0200
+    for r in rows:
+        r["implied"] = rms                            # so a correct ratio is 1.000
     line = vp.summarize("test", rows, 0.0)
-    assert "rms/implied 1.000" in line
-    assert "0.798" not in line
+    assert "rms/implied 1.000" in line                # the root mean square...
+    assert f"rms/implied {mean_abs / rms:.3f}" not in line   # ...not the mean
+
+def test_the_straddle_constant_is_derived_and_shared(vp):
+    """The ATM straddle constant is 2 x phi(0) = 0.797885, and it plays two
+    roles that have to agree: it prices the straddle (atm_identity) and it sets
+    the break-even a vol buyer has to clear (summarize's `pays`). Spelled out
+    once, so a rounding to the textbook 0.8 cannot land in one and not the
+    other — which is what happened while it was inline in both."""
+    assert vp.ATM_STRADDLE == pytest.approx(0.7978845608, abs=1e-9)
+
+    # And the two roles really do use it: the identity at a one-day hold is
+    # that constant times S x sigma x sqrt(t), and break-even is the same
+    # constant times sigma.
+    one_day = vp.INTRADAY_MIN / (vp.TRADING_DAYS * vp.SESSION_MIN)
+    priced = vp.atm_identity(1000.0, 16.0, vp.INTRADAY_MIN)
+    assert priced == pytest.approx(vp.ATM_STRADDLE * 1000.0 * 0.16 * one_day ** 0.5)
+
+    rows = [{"date": None, "move": 0.0, "implied": 0.01, "cost": 0.0,
+             "gross": 0.0, "v_change": None, "v_level": 15.0}]
+    # A move of exactly break-even prints pays 0.000, so the constant is the
+    # one the report compares against.
+    exact = vp.ATM_STRADDLE * 0.01
+    rows[0]["move"] = exact
+    assert "pays +0.000pp" in vp.summarize("at", rows, 0.0)
+    rows[0]["move"] = exact * 0.999
+    assert float(re.search(r"pays\s+([+-]?\d+\.\d+)pp",
+                           vp.summarize("at", rows, 0.0)).group(1)) < 0

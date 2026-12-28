@@ -13,7 +13,8 @@ THE QUESTION
     a volatility regime turns, realized vol outruns implied vol and buying the
     move pays — with no opinion about direction whatsoever. That is the only
     lever left that does not need a directional forecast, and it is testable,
-    because VIX and VIX9D are historical implied vol and yfinance serves them.
+    because VIX, VIX9D and VIX1D are historical implied vol and Cboe publishes
+    their whole history as CSV.
 
 WHAT WOULD COUNT AS AN ANSWER
     Not "the straddle made money". The unconditional variance risk premium is
@@ -26,6 +27,11 @@ WHAT WOULD COUNT AS AN ANSWER
     of being a vol buyer at all, and then slices it. A slice that wins only
     because the unconditional loss is small is not an edge; a slice that beats
     the unconditional number by more than its own noise is.
+
+WHERE THE VOL NUMBERS COME FROM
+    Cboe publishes them directly — see predict/cboe.py. Not yfinance, which
+    capped this file at ten years and whose ten-year window began in a decade
+    with no crash in it. VIX now runs from 1990.
 
 THE TRADE MODELLED
     Decide at day t's close, using the vol index published for day t. Buy the
@@ -46,21 +52,43 @@ WHAT IS NOT MODELLED
     premium actually lives, and it is not offered here: it needs margin the
     trader does not have, and its losses arrive as tails rather than as averages.
 
-WHAT THE ANSWER WAS (10 years, ^SPX, run 2026-12-28)
-    NEGATIVE, and the negative is clean enough to stop here.
+WHAT THE ANSWER WAS (36 years of Cboe data, ^SPX, run 2026-12-28)
+    NEGATIVE, and sharper than the first report of it, for a reason worth
+    recording: the statistic the first report led with was the wrong one.
 
-    Priced at ^VIX1D — the only index with the right tenor for a one-day
-    position, and worth insisting on: ^VIX is a 30-day number that averages
-    0.818x VIX1D and is LOWER on 85.8% of the 923 days where both print, so
-    pricing a one-day straddle at ^VIX overcharges it by about 22% and most of
-    the "cost of buying vol" in the first run was that artefact alone.
+    The first run priced everything at ^VIX1D and read `rms/implied` as the
+    test. It reported 1.055 overnight over 10 years and I took that for
+    "implied slightly UNDER-prices what follows, so there is almost nothing to
+    harvest". The 36-year run reads 1.046 overnight over the same tenor — and
+    loses $384 a trade. Those two cannot both be the whole story.
 
-        hold=overnight  rms/implied 1.055   mean -$403/trade   hit 36.7%
-        hold=intraday   rms/implied 0.885   mean -$1121/trade  hit 26.5%
+    They are not, because a straddle settles at intrinsic value. It collects
+    E|move|, not rms. Daily index moves have excess kurtosis +8.16 overnight
+    and +16.06 intraday, and fat tails pull E|move|/rms below a normal's
+    0.798, so rms can clear the implied sigma while the payoff still loses.
+    The break-even condition is E|move| > 2*phi(0)*sigma = 0.7979*sigma, and
+    that is what the `pays` column measures, in percentage points:
 
-    A ratio of 1.0 means the implied number is an UNBIASED predictor of the vol
-    that follows. There is no systematic under-reaction to harvest, so the
-    premise the whole investigation rested on is not true of this market.
+        index   hold         n     rms/imp   E|mv|   break-even   pays   kurt   $/trade
+        VIX1D   overnight  1158     1.046    0.745%      0.811%  -0.066   +8.2   -383.74
+        VIX1D   intraday   1158     0.877    0.606%      0.795%  -0.189  +16.1  -1074.22
+        VIX9D   overnight  1158     0.949    0.745%      0.894%  -0.149   +8.2   -868.36
+        VIX9D   intraday   1158     0.796    0.606%      0.877%  -0.270  +16.1  -1549.06
+        VIX     overnight  1158     0.905    0.745%      0.937%  -0.192   +8.2  -1139.92
+        VIX     intraday   1158     0.759    0.606%      0.919%  -0.313  +16.1  -1815.30
+        VIX3M   overnight  1158     0.821    0.745%      1.033%  -0.287   +8.2  -1680.39
+        VIX3M   intraday   1158     0.689    0.606%      1.013%  -0.406  +16.1  -2345.32
+
+    Note the first row. That is the configuration the premise actually wanted
+    — right tenor, one-day hold, ratio reading ABOVE 1.0 — and it is the best
+    of the eight and it still loses. Every row has E|move| below break-even.
+
+    The deficit worsens monotonically with tenor, which is the variance risk
+    premium showing up exactly where the literature says it should: the further
+    out the index, the more the implied number is paid for the tail protection
+    it never has to provide over a one-day window. There is no tenor here that
+    pays. The premise was not marginally wrong, it was wrong in the direction
+    the theory predicts.
 
     Nor did any conditional slice rescue it. Across three indices, two holding
     periods and six slices each, not one slice has a positive mean. The
@@ -86,6 +114,7 @@ Usage:  python scripts/backtest_vol_premium.py [--years 10] [--friction 0.22]
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import math
 import pathlib
 import statistics
@@ -93,6 +122,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
 
+from predict import cboe
 from predict.options import bsm
 
 TRADING_DAYS = 252.0
@@ -100,6 +130,15 @@ SESSION_MIN = 390.0
 INTRADAY_MIN = 375.0
 R = 0.04
 CONTRACT_MULT = 100
+
+# 2 x phi(0), the at-the-money straddle constant: 0.7978845608... Two places
+# need it and they must not drift apart — atm_identity prices a straddle with
+# it, summarize prices the BREAK-EVEN on it. Hoisted rather than spelled out
+# twice because a test can then pin the number once. It is written out, not
+# rounded to 0.8: the rounding is a 0.27% error in every straddle cost in the
+# report, and when this was inline in both places a mutation to 0.8 in one of
+# them was invisible to every test that existed at the time.
+ATM_STRADDLE = 2.0 / math.sqrt(2.0 * math.pi)
 
 
 def load(prices: str, vols: list[str], years: int) -> list[dict]:
@@ -145,9 +184,26 @@ _cache: dict[str, dict] = {}
 
 
 def _history(sym: str, years: int) -> dict:
-    import yfinance as yf
-    h = yf.Ticker(sym).history(period=f"{years}y", interval="1d").dropna(subset=["Close"])
-    return {d.date(): float(c) for d, c in zip(h.index, h["Close"])}
+    """Cboe's own publication of the index, not a redistribution of it.
+
+    This was a yfinance fetch and it capped every result in this file at ten
+    years, which is a property of the fetch rather than of the data. Cboe serves
+    VIX from 1990-01-02. The ten-year sample this script first ran on began
+    2016-12-28 and therefore contained no crash; thirty-six years contains
+    2000-02, 2008-09, 2011, 2018Q4, 2020 and 2022.
+
+    The two sources agree to a mean absolute difference of 0.0013 over the days
+    they share, so switching does not move existing numbers — except on
+    2026-02-06, where yfinance says 20.37 and Cboe says 17.76. Cboe is the
+    primary source and is what this returns.
+
+    A `years` of 0 or less means everything available.
+    """
+    data = cboe.fetch(sym)
+    if not years or years <= 0:
+        return data
+    cutoff = dt.date.today() - dt.timedelta(days=int(365.25 * years))
+    return {d: v for d, v in data.items() if d >= cutoff}
 
 
 def straddle_cost(spot: float, vol_index: float, hold_min: float) -> float:
@@ -183,8 +239,7 @@ def atm_identity(spot: float, vol_index: float, hold_min: float) -> float:
     drift and discounting term, and makes the band tight enough to bite.
     """
     t = hold_min / (TRADING_DAYS * SESSION_MIN)
-    phi0 = 1.0 / math.sqrt(2.0 * math.pi)
-    return 2.0 * phi0 * spot * (vol_index / 100.0) * math.sqrt(t)
+    return ATM_STRADDLE * spot * (vol_index / 100.0) * math.sqrt(t)
 
 
 def build(rows: list[dict], vol_key: str, hold: str) -> list[dict]:
@@ -242,18 +297,34 @@ def summarize(label: str, rows: list[dict], friction: float) -> str:
     rms = math.sqrt(statistics.mean(r["move"] ** 2 for r in rows))
     mean_imp = statistics.mean(r["implied"] for r in rows)
     ratio = rms / mean_imp if mean_imp else float("nan")
+
+    # AND THE STATISTIC THAT ACTUALLY DECIDES IT. rms/implied answers "is the
+    # implied number a fair estimate of sigma", but a straddle settles at
+    # intrinsic value, so what is collected is the MEAN ABSOLUTE move, not its
+    # root mean square. A correctly priced normal breaks even when E|move| =
+    # 2 x phi(0) x sigma = 0.7979 sigma, and for a normal those two questions
+    # have the same answer. Daily index moves are not normal — excess kurtosis
+    # runs +8 overnight and +16 intraday over 36 years — and fat tails pull
+    # E|move|/rms well below 0.798. So rms can exceed sigma while the straddle
+    # still loses, which is exactly what VIX1D overnight did: ratio 1.046 and
+    # -$384 a trade. Printing only the ratio invited reading that as an edge.
+    e_abs = statistics.mean(r["move"] for r in rows)
+    breakeven = ATM_STRADDLE * mean_imp
+    pays_pp = (e_abs - breakeven) * 100.0
     star = ""
     if se:
         # is this slice distinguishable from zero at 2 standard errors?
         star = "  **" if abs(mean) > 2 * se else ""
     return (f"  {label:34} n={len(rows):5}  mean {mean*CONTRACT_MULT:+8.2f}/trade"
             f"  hit {hit:5.1f}%  rms/implied {ratio:.3f}"
+            f"  pays {pays_pp:+6.3f}pp"
             f"  +/-{2*se*CONTRACT_MULT:.2f}{star}")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--years", default="10")
+    ap.add_argument("--years", default="36",
+                    help="0 means everything Cboe serves")
     ap.add_argument("--friction", type=float, default=0.22,
                     help="round-turn per share for BOTH legs")
     ap.add_argument("--prices", default="^SPX")
@@ -319,7 +390,12 @@ def main() -> int:
             print()
 
     print("  ** = the slice's mean is more than 2 standard errors from zero")
-    print("  realized/implied < 1.000 means the market charged MORE than the move\n")
+    print("  rms/implied < 1.000 means the market charged MORE than the move delivered,")
+    print("    in sigma terms; > 1.000 means the reverse")
+    print("  pays = mean absolute move minus the 0.7979 x sigma a fair straddle costs,")
+    print("    in percentage points. NEGATIVE IS WHAT LOSES MONEY, and it is the column")
+    print("    to trust: rms/implied can read above 1.000 on fat tails while the trade")
+    print("    still loses, because a straddle collects the mean move, not its square root\n")
     return 0
 
 

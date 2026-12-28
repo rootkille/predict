@@ -27,22 +27,31 @@ no API key, no rate limit encountered. Pattern:
 
     https://cdn-api.cboe.com/api/global/us_indices/daily_prices/<SYMBOL>_History.csv
 
-Columns are `DATE,OPEN,HIGH,LOW,CLOSE`, dates as `MM/DD/YYYY`.
+Dates are `MM/DD/YYYY`. **The column layout is not uniform, and assuming that
+it is will silently empty half the table.** Nine series publish
+`DATE,OPEN,HIGH,LOW,CLOSE`; three publish only `DATE,<SYMBOL>` — no OHLC at
+all. A parser that reads column 4 as the close returns an empty series for
+`VVIX`, `OVX` and `GVZ` with no error, which is exactly what happened the
+first time. Read the header.
 
-| Series | Rows | From | To | What it is |
-|---|---|---|---|---|
-| `VIX` | 9,346 | 1990-01-02 | 2026-12-24 | 30-day S&P 500 implied vol |
-| `VVIX` | 5,176 | 2006-03-06 | 2026-12-24 | vol of VIX — a regime detector |
-| `VIX6M` | 4,777 | 2008-01-02 | 2026-12-24 | 6-month leg |
-| `VIX3M` | 4,345 | 2009-09-18 | 2026-12-24 | 3-month leg |
-| `VXN` | 4,351 | 2009-09-14 | 2026-12-24 | Nasdaq-100 |
-| `OVX` | 4,343 | 2009-09-18 | 2026-12-24 | crude oil |
-| `GVZ` | 4,343 | 2009-09-18 | 2026-12-24 | gold |
-| `VXAPL` | 4,012 | 2011-01-07 | 2026-12-24 | Apple |
-| `VXAZN` | 4,012 | 2011-01-07 | 2026-12-24 | Amazon |
-| `VXEEM` | 3,966 | 2011-03-16 | 2026-12-24 | emerging markets |
-| `VIX9D` | 4,019 | 2011-01-04 | 2026-12-24 | 9-day leg |
-| `VIX1D` | 1,160 | 2022-05-13 | 2026-12-24 | 1-day — the honest tenor |
+| Series | Sessions | From | To | Header | What it is |
+|---|---|---|---|---|---|
+| `VIX` | 9,345 | 1990-01-02 | 2026-12-24 | OHLC | 30-day S&P 500 implied vol |
+| `VVIX` | 5,175 | 2006-03-06 | 2026-12-24 | `DATE,VVIX` | vol of VIX — a regime detector |
+| `VIX6M` | 4,776 | 2008-01-02 | 2026-12-24 | OHLC | 6-month leg |
+| `VIX9D` | 4,018 | 2011-01-04 | 2026-12-24 | OHLC | 9-day leg |
+| `VIX3M` | 4,344 | 2009-09-18 | 2026-12-24 | OHLC | 3-month leg |
+| `VXN` | 4,350 | 2009-09-14 | 2026-12-24 | OHLC | Nasdaq-100 |
+| `OVX` | 4,342 | 2009-09-18 | 2026-12-24 | `DATE,OVX` | crude oil |
+| `GVZ` | 4,342 | 2009-09-18 | 2026-12-24 | `DATE,GVZ` | gold |
+| `VXAPL` | 4,011 | 2011-01-07 | 2026-12-24 | OHLC | Apple |
+| `VXAZN` | 4,011 | 2011-01-07 | 2026-12-24 | OHLC | Amazon |
+| `VXEEM` | 3,965 | 2011-03-16 | 2026-12-24 | OHLC | emerging markets |
+| `VIX1D` | 1,159 | 2022-05-13 | 2026-12-24 | OHLC | 1-day — the honest tenor |
+
+Sessions are the rows `predict/cboe.py` actually parses, measured 2026-12-28 —
+not the line counts of the files, which run one higher because they include
+the header.
 
 ### Does Cboe agree with what the app already uses?
 
@@ -82,13 +91,13 @@ things — vol index rose, fell, rose >10%, dearer half, cheaper half. With
 actually in when a regime turns, and on VVIX, which measures how violently the
 market expects to be surprised. Neither was available before.
 
-**VIX1D from 2022-05 rather than 2023-04.** 1,160 sessions instead of 922.
+**VIX1D from 2022-05 rather than 2023-04.** 1,159 sessions instead of 922.
 
 ### What it does not buy
 
 **VIX1D cannot go back further.** 2022-05-13 is where the index begins, not
 where free coverage ends. No amount of money changes this. Any one-day-tenor
-test is permanently capped at about 4.6 years and roughly 1,160 sessions —
+test is permanently capped at about 4.6 years and roughly 1,159 sessions —
 which includes no major crash, because VIX1D did not exist during one. A
 one-day vol edge, if it exists, may simply be unmeasurable on history alone, and
 the only way around it is to stop measuring and start paper trading it.
