@@ -502,13 +502,35 @@ def test_a_short_close_label_says_how_much_day_is_left():
 
 def test_the_day_ticket_threshold_has_one_owner():
     """telegram used to hardcode 120 while features.py decided the label. Two
-    copies is how the label and the ticket policy come to disagree."""
+    copies is how the label and the ticket policy come to disagree.
+
+    It has since gone further than one owner of the NUMBER: there is now one
+    owner of the QUESTION. features.is_day_horizon is the predicate, and three
+    callers used to each answer "is this the day" their own way — telegram with
+    its own copy of the math, the ticket with `label.startswith("in ")` (free
+    text, and it let a 14-minute forecast through as the day thesis), and
+    options with no test at all, which is how the 30-minute tape came to drive
+    the paper ledger. These assertions pin the delegation, so a fourth caller
+    cannot quietly grow a fourth copy."""
     import inspect
-    from predict import features, telegram
-    src = inspect.getsource(telegram._is_day_horizon)
-    assert "DAY_TICKET_MINUTES" in src
-    assert "< 120" not in src
+    from predict import features, options, telegram, ticket
     assert features.DAY_TICKET_MINUTES == 120.0
+    for mod, fn, marker in ((telegram, telegram._is_day_horizon, "features_mod.is_day_horizon"),
+                            (ticket, ticket._day_record, "features_mod.is_day_horizon"),
+                            (options, options.maybe_open, "_is_day(rec)"),
+                            (options, options._is_day, "features_mod.is_day_horizon")):
+        src = inspect.getsource(fn)
+        assert marker in src, f"{mod.__name__}.{fn.__name__} does not delegate ({marker})"
+        assert "startswith(\"in \")" not in src
+    # and the label test is GONE from the ticket's code, not merely bypassed
+    # beside it. Docstring excluded: it names the old approach on purpose.
+    body = inspect.getdoc(ticket._day_record)
+    code = inspect.getsource(ticket._day_record)
+    if body:
+        code = code.replace(body, "", 1)
+    assert 'get("label")' not in code
+    # telegram keeps only the half that is specific to it: today, not just "a day"
+    assert "created_at" in inspect.getsource(telegram._is_day_horizon)
 
 
 def test_the_close_summary_does_not_call_a_sum_a_per_contract_result():

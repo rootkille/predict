@@ -126,10 +126,68 @@ def test_the_loop_hands_the_running_map_to_the_due_check():
     make sync fire while score is still writing the ledger — the exact race
     test_sync_waits_while_score_is_still_running guards against in isolation.
 
+    It also pins that the loop passes the DAY-CALL time rather than letting
+    scheduler_due fall back to its own default: two copies of "09:45" is how the
+    schedule and the thing that claims the day come to disagree.
+
     This is a source assertion because _scheduler_loop is a 30s-sleep thread
     with no seam to drive; it proves the argument is passed, nothing about what
     happens to it."""
     import inspect
-    from predict import app
+    from predict import app, autorefresh
     src = inspect.getsource(app._scheduler_loop)
-    assert "scheduler_due(now, last, running)" in src
+    assert "scheduler_due(now, last, running," in src
+    assert "DEFAULT_DAY_CALL_ET" in src
+    # the day job is registered, or the due check would spawn a KeyError
+    assert app._BATCH_JOBS["day"] == "scripts/day_call.py"
+    assert autorefresh.DEFAULT_DAY_CALL_ET == "09:45"
+
+
+# ------------------------------------------------------------- the day call
+
+def test_the_day_call_fires_once_per_trading_day():
+    """The daily direction call is the only prediction that can open a trade, so
+    the schedule has to produce one every session. Until this job existed
+    nothing did: the watchlist ran "30m", and the paper book was driven by slot
+    calls whose verdicts were coin flips 11 times out of 12."""
+    mon = _t(2026, 12, 28, 9, 45)
+    due = dict(scheduler_due(mon, {}))
+    assert due["day"] == _t(2026, 12, 28, 9, 45).date()
+    # once fired, the rest of the session is quiet about it
+    last = {"day": "2026-12-28"}
+    assert "day" not in dict(scheduler_due(_t(2026, 12, 28, 12, 30), last))
+    # the next session fires again
+    assert "day" in dict(scheduler_due(_t(2026, 12, 29, 9, 45), last))
+
+
+def test_the_day_call_waits_for_its_time_and_not_on_a_weekend():
+    mon = _t(2026, 12, 28, 9, 44)
+    assert "day" not in dict(scheduler_due(mon, {}))
+    assert "day" in dict(scheduler_due(_t(2026, 12, 28, 9, 45), {}))
+    # Saturday: no session, so no call — the script's own guard is the backstop
+    assert "day" not in dict(scheduler_due(_t(2027, 1, 2, 10, 0), {}))
+
+
+def test_the_day_call_time_is_configurable_and_the_default_is_safe():
+    """A malformed setting must fall back rather than raise inside the scheduler
+    loop, where an exception would stop every other job firing too."""
+    mon = _t(2026, 12, 28, 10, 30)
+    assert "day" in dict(scheduler_due(mon, {}, day_call_et="08:00"))
+    assert "day" not in dict(scheduler_due(mon, {}, day_call_et="11:00"))
+    for bad in ("", "nonsense", None, "99:99", "12:75", 1234):
+        # every unusable value falls back to 09:45, which 10:30 is past —
+        # so the day call still fires, instead of being silently cancelled
+        assert "day" in dict(scheduler_due(mon, {}, day_call_et=bad)), bad
+    from predict import autorefresh
+    assert autorefresh.day_call_hhmm("99:99") == (9, 45)
+    assert autorefresh.day_call_hhmm("07:15") == (7, 15)
+
+
+def test_the_day_job_is_registered_with_a_script_that_exists():
+    """A due job with no script is a FileNotFoundError in the scheduler thread
+    every 30 seconds, and the only record of it is a log nobody reads."""
+    import pathlib
+    from predict.app import _BATCH_JOBS
+    root = pathlib.Path(__file__).resolve().parents[1]
+    for job, script in _BATCH_JOBS.items():
+        assert (root / script).exists(), f"{job} -> {script} is missing"

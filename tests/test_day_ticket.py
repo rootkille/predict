@@ -24,11 +24,17 @@ CFG = {"enabled": True, "call_min_prob": 0.60, "put_max_prob": 0.40,
 NOON = datetime(2026, 12, 23, 13, 0, tzinfo=ET)
 
 
-def rec(prob_up=0.80, sigma_pct=0.50, spot=740.0, day="2026-12-23"):
+def rec(prob_up=0.80, sigma_pct=0.50, spot=740.0, day="2026-12-23", tmin=300):
+    """A day-horizon record: 2026-12-23 is a full day, bell 16:00 ET, so a
+    record created at 11:00 has 300 trading minutes ahead. `trading_minutes_ahead`
+    is not decoration — features.is_day_horizon refuses a record that does not
+    SPAN the session, which is what stops a 14-minute forecast from becoming
+    the day thesis."""
     return {
         "symbol": "^XSP",
         "created_at": f"{day}T11:00:00",
-        "horizon": {"label": "close", "target_et": f"{day}T16:00:00"},
+        "horizon": {"label": "close", "target_et": f"{day}T16:00:00",
+                    "trading_minutes_ahead": tmin},
         "snapshot_at_analysis": {"spot": spot, "sigma_pct": sigma_pct},
         "features": {"spot": spot, "horizon_sigma_pct": sigma_pct,
                      "vol_proxies": {"^VIX1D": 12.0}},

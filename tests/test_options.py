@@ -31,13 +31,28 @@ def paper_file(tmp_path, monkeypatch):
 
 
 def _rec(prob=0.62, spot=735.0, sigma=0.30, vix1d=15.0, burst=False,
-         tmin=30, created="2026-12-24T10:00:00",
-         target="2026-12-24T10:30:00-05:00", burst_class=None,
-         count=8, sources=5):
+         tmin=None, created="2026-12-24T10:00:00",
+         target=None, burst_class=None,
+         count=8, sources=5, day=False):
+    """A prediction record. `day=False` (default) is a 30-minute slot; `day=True`
+    is the session's daily call, which is the only kind options.maybe_open will
+    trade. 2026-12-24 is a THURSDAY HALF DAY — the bell is 13:00 ET — so a day
+    record from 10:00 has 180 trading minutes ahead, over
+    features.DAY_TICKET_MINUTES. Writing 16:00 here would have produced a
+    record no predicate accepts and every trading test would pass vacuously.
+
+    An explicit target/tmin still wins over the day default, so a test can ask
+    for a day record aimed at a far-future target and keep the day shape —
+    which is what the hold/flip-guard test needs to hold a position open."""
+    if target is None:
+        target = "2026-12-24T13:00:00-05:00" if day else "2026-12-24T10:30:00-05:00"
+    if tmin is None:
+        tmin = 180 if day else 30
     rec = {
         "symbol": "^XSP",
         "created_at": created,
-        "horizon": {"label": "in 30 min", "target_et": target,
+        "horizon": {"label": ("today's close (13:00 ET)" if day else "in 30 min"),
+                    "target_et": target,
                     "trading_minutes_ahead": tmin},
         "snapshot_at_analysis": {"spot": spot, "sigma_pct": sigma},
         "prediction": {"point_prediction": round(spot * 1.001, 2),
@@ -51,6 +66,13 @@ def _rec(prob=0.62, spot=735.0, sigma=0.30, vix1d=15.0, burst=False,
     if burst_class is not None:
         rec["prediction"]["news_burst_class"] = burst_class
     return rec
+
+
+def _day(**kw):
+    """A record that IS the day — the only kind options.maybe_open will trade.
+    Verdict tests keep the 30-minute default, because the premium tenor and the
+    slot semantics they assert on are the slot's."""
+    return _rec(day=True, **kw)
 
 
 # ---------------------------------------------------------------- verdicts
@@ -226,14 +248,17 @@ def test_verdict_line_has_exit_plan(settings_file):
 
 
 def test_maybe_open_stores_exit_plan(settings_file, paper_file):
-    pos = options.maybe_open(_rec(prob=0.62))
+    pos = options.maybe_open(_day(prob=0.62))
     assert pos and pos["exit_target"] and pos["exit_stop"]
-    assert pos["sigma_pct"] == 0.30 and pos["minutes_ahead"] == 30
+    # 180, not 30: the exit plan is priced off the DAILY call's tenor, which is
+    # the whole session left, not a slot. This is what a position held to the
+    # bell actually has to work with.
+    assert pos["sigma_pct"] == 0.30 and pos["minutes_ahead"] == 180
 
 
 def _open_call(monkeypatch, exit_price, method="direct feed"):
     """Open a CALL paper position and stub the live-price feed."""
-    options.maybe_open(_rec(prob=0.62))
+    options.maybe_open(_day(prob=0.62))
     monkeypatch.setattr(scoring, "actual_price_at",
                         lambda sym, target: (exit_price, method))
     return datetime(2026, 12, 24, 10, 15, tzinfo=options.ET)  # 15m before target
@@ -317,25 +342,25 @@ def test_same_direction_is_hold(settings_file):
 def test_maybe_open_no_duplicate_and_no_borderline_flip(settings_file,
                                                         paper_file):
     # open CALL on disk (far-future target so it stays "open" for the test)
-    first = options.maybe_open(_rec(prob=0.62, created="2026-12-23T12:14:36",
+    first = options.maybe_open(_day(prob=0.62, created="2026-12-23T12:14:36",
                                     target=_FAR))
     assert first and options.stats()["open"] == 1
     # same-direction repeat -> hold, no second position
-    assert options.maybe_open(_rec(prob=0.70, created="2026-12-23T12:37:46",
+    assert options.maybe_open(_day(prob=0.70, created="2026-12-23T12:37:46",
                                    target=_FAR)) is None
     # borderline opposite -> flip guard, no position
-    assert options.maybe_open(_rec(prob=0.40, created="2026-12-23T12:36:52",
+    assert options.maybe_open(_day(prob=0.40, created="2026-12-23T12:36:52",
                                    target=_FAR)) is None
     assert options.stats()["open"] == 1
     # decisive opposite -> reversal allowed
-    assert options.maybe_open(_rec(prob=0.25, created="2026-12-23T13:00:00",
+    assert options.maybe_open(_day(prob=0.25, created="2026-12-23T13:00:00",
                                    target=_FAR)) is not None
     assert options.stats()["open"] == 2
 
 
 def test_open_position_ignores_matured(settings_file, paper_file):
     # a position past its target must not veto new signals (late grade)
-    options.maybe_open(_rec(prob=0.62, created="2026-12-23T12:14:36",
+    options.maybe_open(_day(prob=0.62, created="2026-12-23T12:14:36",
                             target="2026-12-23T16:00:00-05:00"))
     assert options._open_position("^XSP") is None
 
@@ -451,13 +476,13 @@ def test_est_premium_guards():
 
 def test_paper_open_idempotent_and_grade_cycle(settings_file, paper_file,
                                                monkeypatch):
-    rec = _rec(prob=0.65)
+    rec = _day(prob=0.65)
     pos = options.maybe_open(rec, "predictions/x.json")
     assert pos and pos["status"] == "open" and pos["side"] == "CALL"
     # same prediction again -> no duplicate
     assert options.maybe_open(rec, "predictions/x.json") is None
     # SKIP verdicts never open
-    assert options.maybe_open(_rec(prob=0.50), "predictions/y.json") is None
+    assert options.maybe_open(_day(prob=0.50), "predictions/y.json") is None
 
     # grade when the target passes: fake actuals
     monkeypatch.setattr(scoring, "actual_price_at",
@@ -473,8 +498,7 @@ def test_paper_open_idempotent_and_grade_cycle(settings_file, paper_file,
     assert st["closed"] == 1 and st["wins"] == 1 and st["win_rate"] == 1.0
 
     # losing side: PUT that goes the wrong way -> total premium loss
-    rec2 = _rec(prob=0.30, created="2026-12-24T11:00:00",
-                target="2026-12-24T11:30:00-05:00")
+    rec2 = _day(prob=0.30, created="2026-12-24T09:45:00")
     pos2 = options.maybe_open(rec2, "predictions/z.json")
     assert pos2["side"] == "PUT"
     monkeypatch.setattr(scoring, "actual_price_at", lambda sym, tgt: (737.5, "test"))
@@ -487,17 +511,21 @@ def test_paper_open_idempotent_and_grade_cycle(settings_file, paper_file,
     early = datetime(2026, 12, 24, 9, 0, tzinfo=options.ET)
     assert options.grade_open(now=early) == []
 
-    # actual unavailable -> position stays open for a later pass
-    options.maybe_open(_rec(prob=0.65, created="2026-12-24T12:00:00",
-                            target="2026-12-24T12:30:00-05:00"), "predictions/w.json")
+    # actual unavailable -> position stays open for a later pass.
+    # Dec 23 is a FULL day (bell 16:00), so a record aimed at the bell has both
+    # matured by 16:30 and still be a day call. Dec 24's bell is 13:00, which is
+    # why the slot-shaped target this used to pass (12:30) is not one.
+    options.maybe_open(_day(prob=0.65, created="2026-12-23T09:45:00",
+                            target="2026-12-23T16:00:00-05:00", tmin=375),
+                       "predictions/w.json")
     monkeypatch.setattr(scoring, "actual_price_at", lambda sym, tgt: (None, "no bar"))
-    future3 = datetime.fromisoformat("2026-12-24T12:31:00-05:00")
+    future3 = datetime.fromisoformat("2026-12-23T16:30:00-05:00")
     assert options.grade_open(now=future3) == []
     assert options.stats()["open"] >= 1
 
 
 def test_paper_reset(settings_file, paper_file):
-    options.maybe_open(_rec(prob=0.65), "predictions/x.json")
+    options.maybe_open(_day(prob=0.65), "predictions/x.json")
     assert options.stats()["open"] == 1
     options.reset_paper()
     assert options.stats()["open"] == 0
@@ -673,7 +701,7 @@ def test_open_stores_the_chain_premium_not_the_model_one(settings_file,
     a notional, so avg_ret_pct measured nothing. The chain mid is the basis."""
     # sigma wide enough that the 1-sigma gain clears the real contract's cost,
     # so the verdict is not SKIP and a position is actually opened
-    rec = _rec(prob=0.65, sigma=1.20)
+    rec = _day(prob=0.65, sigma=1.20)
     rec["chain_slice"] = {"expiry": "2026-12-28", "source": "yahoo",
                           "rows": [{"side": "call", "strike": 735.0,
                                     "bid": 2.02, "ask": 2.13, "volume": 10}]}
@@ -691,7 +719,7 @@ def test_open_stores_the_chain_premium_not_the_model_one(settings_file,
 
 def test_open_falls_back_to_the_model_premium_without_a_chain(settings_file,
                                                               paper_file):
-    pos = options.maybe_open(_rec(prob=0.65), "predictions/x.json")
+    pos = options.maybe_open(_day(prob=0.65), "predictions/x.json")
     assert pos["premium_source"] == "model"
     assert pos["premium"] == pos["model_premium"]
 
@@ -700,7 +728,7 @@ def test_open_does_not_duplicate_under_concurrent_writers(settings_file,
                                                           paper_file):
     """Duplicate check and append happen in one locked transaction, so two
     processes opening the same prediction cannot both pass the check."""
-    rec = _rec(prob=0.65)
+    rec = _day(prob=0.65)
     assert options.maybe_open(rec, "predictions/x.json") is not None
     assert options.maybe_open(rec, "predictions/x.json") is None
     assert options.stats()["open"] == 1
@@ -713,7 +741,7 @@ def test_corrupt_ledger_is_quarantined_not_replaced(settings_file, paper_file):
     paper_file.write_text('{"positions": [{"symbol": "^XS')
     assert options._paper_load() == {"positions": []}
     assert list(paper_file.parent.glob("paper_positions.json.corrupt-*"))
-    assert options.maybe_open(_rec(prob=0.65), "predictions/x.json") is not None
+    assert options.maybe_open(_day(prob=0.65), "predictions/x.json") is not None
 
 
 # ---------------------------------------------------------------- IV solving
@@ -837,3 +865,69 @@ def test_blocking_event_still_fires_inside_the_calendar():
     # a horizon weeks away that merely CONTAINS the event is not an entry trap
     assert events.blocking_event(f"{y - 1}-01-01T09:00:00-05:00",
                                  f"{y + 1}-01-01T09:00:00-05:00") is None
+
+
+# ------------------------------------------------- only the daily call trades
+
+def _slot_rec(**kw):
+    """A 30-minute slot record with the same confidence as a day call."""
+    return _rec(**kw)
+
+
+def test_a_thirty_minute_call_never_opens_a_position(settings_file, paper_file):
+    """THE change. Until now evaluate() ran on whatever horizon had just been
+    analysed, and that was the 30-minute one, because the watchlist is set to
+    "30m" and auto-refresh fires every slot. Over the 12 verdicts stored, 11
+    were coin flips and the ledger sat at 0 open / 4 closed: the near-unanswerable
+    question was what traded, and the daily call the trader asked for never
+    reached the book.
+
+    A confident slot verdict must still be COMPUTED — it is real information and
+    the session board shows it — it must simply not become a position."""
+    slot = _slot_rec(prob=0.88, sigma=0.20)
+    sig = options.evaluate(slot)
+    assert sig["action"] == "CALL" and sig["is_day"] is False
+    assert options.maybe_open(slot, "predictions/slot.json") is None
+    assert options.stats()["open"] == 0
+
+    day = _day(prob=0.88, sigma=0.20)
+    assert options.maybe_open(day, "predictions/day.json") is not None
+    assert options.stats()["open"] == 1
+
+
+def test_the_day_flag_is_the_one_the_trading_gate_uses(settings_file, paper_file):
+    """The label the UI shows and the gate that trades must not disagree: a
+    verdict printed as tradeable that cannot open a position is worse than no
+    verdict, because the trader acts on the print."""
+    for kw, want in ((dict(day=True), True), (dict(day=False), False)):
+        rec = _rec(prob=0.62, **kw)
+        assert options.evaluate(rec)["is_day"] is want
+        opened = options.maybe_open(rec, "predictions/x.json") is not None
+        assert opened is want, f"day={want}: flag and gate disagree"
+        options.reset_paper()
+
+
+def test_a_close_horizon_asked_late_in_the_day_is_not_a_day_call(settings_file,
+                                                                 paper_file):
+    """2026-12-24 at 12:48 had 14 trading minutes left and a label reading
+    "today's close (13:00 ET)" — the words of the day ticket. That 14-minute
+    forecast became THE day thesis for the trade ticket. The bell alone is not
+    enough: a 30-min slot fired near the close is clamped to the same bell, so
+    the record has to SPAN the session."""
+    late = _rec(prob=0.70, day=True, created="2026-12-24T12:48:00",
+                tmin=14)
+    assert options.evaluate(late)["is_day"] is False
+    assert options.maybe_open(late, "predictions/late.json") is None
+    assert options.stats()["open"] == 0
+
+
+def test_a_day_aimed_at_tomorrow_is_still_a_day_call(settings_file, paper_file):
+    """features.is_day_horizon deliberately does not ask when the record was
+    created. An evening run aiming at the next session's bell is a day call for
+    that session — which is what ticket.session_of resolves to after the close.
+    Putting the created-date test in the predicate would have made the trading
+    gate reject exactly the records it exists to trade."""
+    tonight = _rec(prob=0.68, day=True, created="2026-12-24T17:30:00",
+                   target="2026-12-28T16:00:00-05:00", tmin=390)
+    assert options.evaluate(tonight)["is_day"] is True
+    assert options.maybe_open(tonight, "predictions/tonight.json") is not None

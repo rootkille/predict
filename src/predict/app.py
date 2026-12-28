@@ -48,6 +48,7 @@ def _autorefresh_loop() -> None:
 _BATCH_JOBS = {
     "score":  "scripts/score_pass.py",     # grade due predictions, every :00/:30
     "sync":   "scripts/broker_sync.py",    # mirror ledger -> Alpaca paper, lags score
+    "day":    "scripts/day_call.py",       # the session's daily direction call
     "digest": "scripts/daily_digest.py",   # close summary, 16:15 ET Mon-Fri
     "brief":  "scripts/morning_brief.py",  # pre-market brief, 09:00 ET Mon-Fri
 }
@@ -74,7 +75,8 @@ def _fired_key(v) -> str | None:
     return str(v)
 
 
-def scheduler_due(now_et, last: dict, running: dict | None = None) -> list[tuple[str, object]]:
+def scheduler_due(now_et, last: dict, running: dict | None = None,
+                  day_call_et: str = "09:45") -> list[tuple[str, object]]:
     """Which batch jobs are due at `now_et`, given last-fired markers.
 
     Pure (no I/O, no clock reads beyond the argument) so the schedule is
@@ -92,6 +94,14 @@ def scheduler_due(now_et, last: dict, running: dict | None = None) -> list[tuple
                mid-pass, the exit says nothing about whether this slot's
                score ever ran). Being a pass behind score is the point: sync
                reports what the simulation decided, never the reverse.
+      day    — the session's DAILY direction call, once per calendar day from
+               `day_call_et`. This is the prediction that trades: options.
+               maybe_open only opens on a record features.is_day_horizon
+               accepts, and until this job existed nothing produced one on a
+               schedule, so the book was being driven by the 30-minute tape.
+               The window is not the guard — autorefresh.run_day_call claims
+               the day with a lock and checks in_session(), so a missed
+               09:45 still fires later the same session.
       digest — 16:15 ET Mon-Fri, at most once per calendar day
       brief  — 09:00 ET Mon-Fri, at most once per calendar day
     """
@@ -106,6 +116,10 @@ def scheduler_due(now_et, last: dict, running: dict | None = None) -> list[tuple
             and _fired_key(last.get("sync")) != slot_key):
         due.append(("sync", slot))
     if now_et.weekday() < 5:  # Mon-Fri; holidays handled by the scripts' guard
+        from . import autorefresh as _ar
+        if (now_et.hour, now_et.minute) >= _ar.day_call_hhmm(day_call_et) \
+                and _fired_key(last.get("day")) != _fired_key(now_et.date()):
+            due.append(("day", now_et.date()))
         if (now_et >= now_et.replace(hour=16, minute=15, second=0, microsecond=0)
                 and _fired_key(last.get("digest")) != _fired_key(now_et.date())):
             due.append(("digest", now_et.date()))
@@ -130,7 +144,9 @@ def _scheduler_loop() -> None:
     root = config.DATA_DIR.parent
     logs = root / "logs"
     logs.mkdir(exist_ok=True)
-    print("[scheduler] batch-job thread started — score :00/:30 · "
+    from . import autorefresh as autorefresh_mod
+    print("[scheduler] batch-job thread started — day call "
+          f"{autorefresh_mod.DEFAULT_DAY_CALL_ET} · score :00/:30 · "
           "sync after score · digest 16:15 · brief 09:00 (ET)", flush=True)
     # "Which slot has this job already run" used to live in a dict that died
     # with the process. A restart at 09:05 re-ran the 09:00 morning brief and
@@ -156,7 +172,8 @@ def _scheduler_loop() -> None:
                 if rc != 0:
                     print(f"[scheduler] {job} exited {rc} — see the job log",
                           flush=True)
-            for job, key in scheduler_due(now, last, running):
+            for job, key in scheduler_due(now, last, running,
+                                          autorefresh_mod.DEFAULT_DAY_CALL_ET):
                 last[job] = _fired_key(key)     # store the comparable form
                 atomicio.write_json(state_file, last)
                 script = _BATCH_JOBS[job]

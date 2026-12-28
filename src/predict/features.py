@@ -27,6 +27,53 @@ MIN_TRADEABLE_MINUTES = 15.0
 DAY_TICKET_MINUTES = 120.0
 
 
+def is_day_horizon(rec: dict) -> bool:
+    """Does this record describe a full session's close, rather than a slot?
+
+    THE ONE TEST, because three callers used to each have their own and they
+    had already drifted apart. telegram asked "is the target the bell AND was
+    it created today"; the ticket asked "does the label not start with 'in '",
+    which is a string the model is free to reword and which no 30-minute record
+    clamped to the bell fails; options asked nothing at all and opened paper
+    positions off whatever horizon had just been analysed.
+
+    Three conditions, all about the record's own computed horizon rather than
+    any label text:
+      1. the target is a real closing bell on a trading day
+      2. the target time IS that bell — not "close-ish", not "long"
+      3. it SPANS the day: at least DAY_TICKET_MINUTES of session ahead. A
+         30-minute slot fired at 15:33 is clamped to the same bell, so the
+         bell alone is not enough.
+
+    Deliberately NOT asked here: whether the record was created today. An
+    evening run aiming at the next session's bell is still a day call for that
+    session — `ticket.session_of` decides which day is being traded, and
+    telegram adds the created-date test on top for its own "today's ticket"
+    purpose. Putting it in here would have made the trading gate reject
+    exactly the records it exists to trade.
+    """
+    hz = rec.get("horizon") or {}
+    tgt = hz.get("target_et")
+    if not tgt:
+        return False
+    try:
+        t = datetime.fromisoformat(str(tgt))
+    except (TypeError, ValueError):
+        return False
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=ET)
+    d = t.date()
+    if not config.is_trading_day(d):
+        return False
+    cm = config.session_close_min(d)
+    if t.hour * 60 + t.minute != cm:
+        return False
+    try:
+        return float(hz.get("trading_minutes_ahead") or 0) >= DAY_TICKET_MINUTES
+    except (TypeError, ValueError):
+        return False
+
+
 def parse_horizon(horizon: str, now_et: datetime | None = None) -> dict:
     """Parse a horizon string into a target datetime (ET) and minutes-of-session math.
 

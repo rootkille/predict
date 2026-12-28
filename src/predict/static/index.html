@@ -2157,9 +2157,9 @@ async function loadSettings() {
       '<span class="hint">round-trip friction (spread+theta+slippage) as % of premium — used by the 30-min verdict gate; the day ticket measures the spread off the live chain instead</span></div>' +
     '<div class="set-row"><label>Commission / ct</label>' +
       '<input type="number" step="5" min="0" value="' + (op.commission_rt_x100 ?? 130) + '" style="max-width:90px" onchange="patchOpt(\'commission_rt_x100\',this)">' +
-      '<span class="hint">your broker\'s ROUND-TRIP commission in cents per contract ($0.65 a leg = 130). ' +
-        'This is the one cost the ticket cannot look up, and at a $1.65 premium it is most of the money ' +
-        'at risk — set 0 if you pay none, or every ticket comes back "not tradeable"</span></div>' +
+      '<span class="hint">your broker\'s ROUND-TRIP commission in cents per CONTRACT ($0.65 a leg = 130). ' +
+        'This is the one cost the ticket cannot look up — the spread it measures off the live quote. ' +
+        'Set 0 if you pay none</span></div>' +
     '<div class="set-row"><label>Alpaca paper — read</label>' +
       '<input type="checkbox" ' + (br.enabled ? 'checked' : '') + ' onchange="patchSettings({broker:{enabled:this.checked}})">' +
       '<span class="hint">lets the app read the paper account and look up contracts. ' +
@@ -2179,7 +2179,7 @@ async function loadSettings() {
         ' · real money only at n ≥ ' + (ops.min_sample ?? 30) + ' with avg &gt; 0' + '</span>' +
       '<button class="set-btn danger" onclick="resetPaper()">reset paper log</button></div>' +
   '</div>' +
-  '<div class="set-sec"><h3>Watchlist <span class="hint">— the intraday loop predicts enabled symbols every :00/:30</span></h3>' +
+  '<div class="set-sec"><h3>Watchlist <span class="hint">— the 30-min tape predicts enabled symbols every :00/:30 (evidence and exit timing only). The <b>daily direction call</b> runs once per session and is the only prediction that opens a trade</span></h3>' +
     '<table class="set-tbl"><thead><tr><th>Symbol</th><th style="width:80px">Horizon</th><th>Telegram chat</th>' +
     '<th style="width:36px">On</th><th style="width:34px"></th></tr></thead><tbody>' +
     wl.map(it =>

@@ -81,8 +81,17 @@ def session_of(now: datetime):
 
 def _day_record(symbol: str, now: datetime) -> dict | None:
     """The stored prediction whose horizon IS the day — the one that answers
-    "where does this session close", as opposed to the 30-minute slot calls."""
-    from . import scoring
+    "where does this session close", as opposed to the 30-minute slot calls.
+
+    The "is it the day" test is features.is_day_horizon. This used to filter on
+    a prefix of the horizon LABEL, which let through the case that mattered: a
+    "close" horizon asked late in the day. On 2026-12-24 at 12:48 there were 14
+    trading minutes left, the label read "today's close (13:00 ET)", and that
+    14-minute forecast became THE day thesis for the ticket. The span test in
+    features.is_day_horizon rejects it, and features already prints the minutes
+    left in the label so the trader can see why. The label is also free text the
+    model can reword, so it was never a safe test to begin with."""
+    from . import features as features_mod, scoring
     target_day = session_of(now)
     best = None
     try:
@@ -107,9 +116,9 @@ def _day_record(symbol: str, now: datetime) -> dict | None:
                 t = t.replace(tzinfo=ET)
             if t.date() != target_day:
                 continue
-            # the day ticket wants the CLOSE, not a 30-min slot that happens
-            # to expire later the same day
-            if (hz.get("label") or "").lower().startswith("in "):
+            # the day ticket wants the CLOSE and a full session behind it, not a
+            # 30-min slot that happens to expire later the same day
+            if not features_mod.is_day_horizon(rec):
                 continue
             if best is None:
                 best = rec

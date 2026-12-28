@@ -29,6 +29,29 @@ ET = ZoneInfo("America/New_York")
 SLOT_MINUTES = 30
 LOCK_MAX_AGE_S = 3 * 3600  # a crashed claim only blocks its own slot; prune stale files
 
+# When the session's daily direction call is made. 09:45 rather than 09:30 so
+# it is not decided on the opening auction's noise, and early enough that most
+# of the session is still ahead of it (375 trading minutes — comfortably over
+# features.DAY_TICKET_MINUTES, which is what makes the record a day call).
+DEFAULT_DAY_CALL_ET = "09:45"
+
+
+def day_call_hhmm(at_et: str) -> tuple[int, int]:
+    """Parse a "HH:MM" setting into an (hour, minute) pair, falling back to
+    DEFAULT_DAY_CALL_ET on anything unusable — including a value that parses but
+    is out of range. "99:99" is the case int() does not catch: it would compare
+    as "never fire", silently cancelling the only prediction that trades. Both
+    the scheduler's due-check and the claim use this, so the schedule and the
+    thing that claims the day cannot come to disagree about when the day starts.
+    """
+    try:
+        hh, mm = (int(x) for x in str(at_et).split(":")[:2])
+    except (ValueError, AttributeError, TypeError):
+        hh, mm = -1, -1
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        hh, mm = (int(x) for x in DEFAULT_DAY_CALL_ET.split(":"))
+    return hh, mm
+
 
 # ---------------------------------------------------------------- session guard
 
@@ -112,6 +135,81 @@ def _prune_locks() -> None:
 # slots already alerted on: a failing analyze is retried every tick, but the
 # Telegram alert fires once per (symbol, slot) — not once per 30s retry
 _alerted: set = set()
+
+
+# ---------------------------------------------------------------- the day call
+
+def day_key(now_et: datetime) -> str:
+    """The daily call's identity: one per trading day, not one per slot. The
+    key is the DATE, so it cannot collide with a 30-min slot key
+    (YYYYMMDDTHHMM) in the same lock namespace."""
+    return now_et.strftime("%Y%m%d")
+
+
+def day_call_due(now_et: datetime, at_et: str = DEFAULT_DAY_CALL_ET) -> bool:
+    """Has the session's daily direction call come due?
+
+    `at_et` is wall-clock ET, "HH:MM". Due from that minute onward, all session
+    long — the claim lock is what makes it once-a-day, not this window, so a
+    server that was down at 09:45 still gets its call at 10:15 rather than
+    never. Outside the session (pre-open, after the bell, holiday) never."""
+    if not in_session(now_et):
+        return False
+    return (now_et.hour, now_et.minute) >= day_call_hhmm(at_et)
+
+
+def run_day_call(now_et: datetime | None = None, source: str = "auto",
+                 at_et: str = DEFAULT_DAY_CALL_ET) -> list[str]:
+    """Run each enabled symbol's DAILY direction call for this session, once.
+
+    Separate from run_due() on purpose. run_due is the 30-minute tape: it feeds
+    the session board and the exit evidence, and its verdicts are informational.
+    The daily call is the one that decides the trade — features.is_day_horizon
+    plus options.maybe_open mean only this record can open a position — so it
+    gets its own cadence and its own lock rather than being whatever horizon
+    happened to be configured on the watchlist.
+
+    'close' is the horizon that asks "where does this session end", which is the
+    question the trader's pattern starts with. features.parse_horizon already
+    rolls a session that is nearly over onto the next one, so a late first-fire
+    cannot produce a 14-minute forecast wearing the day ticket's label."""
+    now_et = now_et or datetime.now(ET)
+    _prune_locks()
+    if not day_call_due(now_et, at_et):
+        return []
+    from . import analyze, telegram, watchlist
+    key = day_key(now_et)
+    out: list[str] = []
+    for entry in watchlist.enabled():
+        symbol = entry["symbol"]
+        try:
+            if not claim_slot(symbol, key):
+                continue                      # already made today
+            rec = analyze.analyze(symbol, "close")
+            p = rec.get("prediction") or {}
+            sig = rec.get("options_signal") or {}
+            out.append(
+                f"[{now_et:%H:%M:%S} ET] {source} DAY CALL {symbol}: "
+                f"{p.get('direction')} P(up)={p.get('prob_up')} "
+                f"(sigma {(rec.get('features') or {}).get('horizon_sigma_pct')}%) "
+                + (f"[{sig.get('action')}]" if sig.get("action") else ""))
+        except Exception as e:
+            # release the claim so the next tick retries — same reasoning as
+            # run_due: a transient LLM or feed failure must not void the day
+            try:
+                _lock_path(symbol, key).unlink()
+            except Exception:
+                pass
+            out.append(f"[{now_et:%H:%M:%S} ET] {source} DAY CALL {symbol} "
+                       f"FAILED: {e}")
+            if (symbol, key) not in _alerted:
+                _alerted.add((symbol, key))
+                try:
+                    telegram.send(telegram.fmt_system_alert(
+                        f"{symbol} daily direction call failed: {e}"))
+                except Exception:
+                    pass
+    return out
 
 
 # ---------------------------------------------------------------- the tick

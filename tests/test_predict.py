@@ -171,6 +171,78 @@ def test_trading_minutes_one_week():
     assert 5.0 < h["trading_days_ahead"] < 5.3
 
 
+# ------------------------------------------------- is this the DAY, or a slot?
+
+def _hz(target, tmin, label="x"):
+    return {"symbol": "^XSP", "created_at": "2026-12-23T11:00:00",
+            "horizon": {"label": label, "target_et": target,
+                        "trading_minutes_ahead": tmin}}
+
+
+def test_a_full_session_close_is_a_day_call():
+    """2026-12-23 is a full day; the bell is 16:00 and 300 minutes are ahead."""
+    assert features.is_day_horizon(_hz("2026-12-23T16:00:00", 300)) is True
+    # a naive target is read as ET, not rejected: the records on disk are naive
+    assert features.is_day_horizon(_hz("2026-12-23T16:00:00-05:00", 300)) is True
+
+
+def test_a_slot_is_not_a_day_call_even_aimed_at_the_bell():
+    """A 30-minute slot fired at 15:33 is clamped to the same 16:00 bell, so the
+    bell alone cannot be the test — the record has to SPAN the session."""
+    assert features.is_day_horizon(
+        _hz("2026-12-23T15:30:00", 30, "in 30 min")) is False
+    assert features.is_day_horizon(
+        _hz("2026-12-23T16:00:00", 27, "in 30 min (clamped to 16:00 close)")) \
+        is False
+
+
+def test_a_close_asked_with_minutes_left_is_not_a_day_call():
+    """The case that reached the ledger. 2026-12-24 at 12:48 had 14 trading
+    minutes to the 13:00 half-day bell, the label read "today's close", and that
+    14-minute forecast became THE day thesis for the trade ticket."""
+    assert features.is_day_horizon(
+        _hz("2026-12-24T13:00:00-05:00", 14.1, "today's close (13:00 ET)")) \
+        is False
+    # exactly at the threshold is a day call; just under is not
+    assert features.is_day_horizon(
+        _hz("2026-12-24T13:00:00-05:00", 120.0)) is True
+    assert features.is_day_horizon(
+        _hz("2026-12-24T13:00:00-05:00", 119.9)) is False
+
+
+def test_a_target_that_is_not_the_bell_is_not_a_day_call():
+    """Not "close-ish", not "long". A 15:30 target two hours before the bell is
+    a slot call however much session is behind it."""
+    assert features.is_day_horizon(_hz("2026-12-23T15:30:00", 300)) is False
+    assert features.is_day_horizon(_hz("2026-12-23T12:00:00", 300)) is False
+
+
+def test_a_holiday_bell_is_not_a_day_call():
+    """Dec 25 2026 is a market holiday. Nothing trades on it, so nothing aimed
+    at its bell is a session the system will act on."""
+    assert features.is_day_horizon(_hz("2026-12-25T16:00:00", 390)) is False
+
+
+def test_a_missing_or_unreadable_horizon_is_never_a_day_call():
+    """The predicate is the trading gate's only guard, so it must fail CLOSED:
+    a record it cannot read is a record that does not trade."""
+    for bad in ({}, {"horizon": {}}, {"horizon": {"target_et": None}},
+                {"horizon": {"target_et": "not a date", "trading_minutes_ahead": 300}},
+                _hz("2026-12-23T16:00:00", None),
+                _hz("2026-12-23T16:00:00", "abc")):
+        assert features.is_day_horizon(bad) is False, bad
+
+
+def test_the_predicate_does_not_ask_when_the_record_was_created():
+    """An evening run aiming at the next session's bell is a day call for THAT
+    session — ticket.session_of resolves to it after the close. Telegram adds
+    the created-date test on top for its own "today's ticket" purpose; putting it
+    in here would make the trading gate reject the records it exists to trade."""
+    rec = _hz("2026-12-28T16:00:00-05:00", 390)
+    rec["created_at"] = "2026-12-24T17:30:00"       # the evening before
+    assert features.is_day_horizon(rec) is True
+
+
 # ---------------------------------------------------------------- vol math (hand-verified anchors)
 
 def _mk_feats(vix1d=None, atm_iv=None, spot=733.0, prev=731.59, symbol=None):

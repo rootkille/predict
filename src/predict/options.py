@@ -359,6 +359,16 @@ def open_position(symbol: str, now: datetime | None = None) -> dict | None:
     return _open_position(symbol, now)
 
 
+def _is_day(rec: dict) -> bool:
+    """features.is_day_horizon, imported lazily and never raising: a signal
+    must not die because the horizon predicate did."""
+    try:
+        from . import features as features_mod
+        return bool(features_mod.is_day_horizon(rec))
+    except Exception:
+        return False
+
+
 def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
     """Derive the CALL/PUT/SKIP verdict for one prediction record.
     Returns None when the layer is disabled or the record lacks a verdict
@@ -606,6 +616,12 @@ def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
         "cost_pct": cfg["cost_pct"],
         "target_et": hz.get("target_et"),
         "created_at": rec.get("created_at"),
+        # Is this the DAILY call — the only kind maybe_open will trade? Stamped
+        # on the signal so the UI and Telegram can label a verdict instead of
+        # leaving the trader to infer that a CALL on a 30-minute record was
+        # never a trade. Same test the trading gate uses, so the label cannot
+        # disagree with what happened.
+        "is_day": _is_day(rec),
         "exit_target": exit_target,         # take-profit level (1-sigma move)
         "exit_stop": exit_stop,             # thesis-invalidated level (~-50% prem)
         "time_stop_et": hz.get("target_et"),
@@ -831,12 +847,23 @@ def maybe_open(rec: dict, file_path=None) -> dict | None:
     moment of trading (not just at signal time). Idempotent per
     (symbol, target, created_at). Never raises.
 
+    ONLY THE DAILY CALL TRADES. A 30-minute record still gets a verdict — it is
+    real information and the session board shows it — but it never opens a
+    position. This gate did not exist, so `evaluate` ran on whatever horizon had
+    just been analysed, and that was the 30-minute one (the watchlist is set to
+    "30m" and auto-refresh fires every slot). Over the 12 verdicts stored, 11
+    were coin flips and the ledger sat at 0 open / 4 closed: the thing that was
+    trading was the near-unanswerable question, and the daily call the trader
+    actually asked for never reached the book at all.
+
     The duplicate check and the append happen inside ONE locked
     read-modify-write: the app thread and the score_pass subprocess both open
     positions, and checking outside the lock let them both pass the check and
     append the same prediction twice — doubling every downstream P&L.
     """
     try:
+        if not _is_day(rec):
+            return None
         sig = evaluate(rec, open_pos=_open_position(rec.get("symbol")))
         if (not sig or sig["action"] == "SKIP" or sig.get("hold_since")
                 or not (sig.get("premium") or (sig.get("chain") or {}).get("mid_x100"))):

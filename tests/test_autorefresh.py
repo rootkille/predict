@@ -122,3 +122,92 @@ def test_run_due_success_claims_slot_and_skips_second_tick(datadir, monkeypatch)
     # the claim still blocks a double run
     autorefresh.run_due(now + timedelta(seconds=30), source="app")
     assert calls["n"] == 1
+
+
+# ------------------------------------------------------------- the day call
+
+def test_day_call_is_not_due_before_its_time_and_never_outside_session(datadir):
+    """09:45 is a floor, not a slot: the opening auction's first fifteen minutes
+    are noise, and the call has to be made with most of the session still ahead
+    of it or features.is_day_horizon will not accept the record it produces."""
+    day = datetime(2026, 12, 24, tzinfo=ET)
+    for hh, mm, due in ((9, 30, False), (9, 44, False), (9, 45, True),
+                        (12, 0, True), (12, 59, True)):
+        assert autorefresh.day_call_due(day.replace(hour=hh, minute=mm)) is due, \
+            f"{hh:02d}:{mm:02d}"
+    # pre-market and after the bell: never, whatever the clock says
+    assert autorefresh.day_call_due(day.replace(hour=8, minute=0)) is False
+    assert autorefresh.day_call_due(day.replace(hour=13, minute=30)) is False
+    # and a holiday is not a session
+    hol = datetime(2026, 12, 25, 10, 0, tzinfo=ET)
+    assert autorefresh.day_call_due(hol) is False
+
+
+def test_day_call_runs_once_per_session_on_the_close_horizon(datadir, monkeypatch):
+    """The daily call is the ONLY prediction that can open a trade, so it has to
+    exist every session and exist exactly once. Before this job there was
+    nothing producing one on a schedule — the watchlist ran '30m', and the
+    paper book was being driven by slot calls."""
+    horizons = []
+
+    def ok(symbol, horizon):
+        horizons.append((symbol, horizon))
+        return {"prediction": {"direction": "up", "prob_up": 0.66},
+                "features": {"horizon_sigma_pct": 0.72},
+                "options_signal": {"action": "CALL", "is_day": True}}
+
+    _tick_env(monkeypatch, ok)
+    now = datetime(2026, 12, 24, 9, 45, 10, tzinfo=ET)
+    lines = autorefresh.run_day_call(now, source="app")
+    assert horizons == [("^XSP", "close")], "the day call must ask for the close"
+    assert any("DAY CALL" in l and "0.66" in l for l in lines)
+    # the claim is a DATE, so the rest of the session does not re-run it
+    assert autorefresh._lock_path("^XSP", "20261224").exists()
+    for later in ((10, 15), (11, 0), (12, 30)):
+        assert autorefresh.run_day_call(
+            now.replace(hour=later[0], minute=later[1])) == []
+    assert horizons == [("^XSP", "close")]
+
+
+def test_a_missed_day_call_still_fires_later_in_the_session(datadir, monkeypatch):
+    """A server that was down at 09:45 must not lose the day. The window is a
+    floor and the lock is the guard, so 10:15 still gets its call."""
+    horizons = []
+
+    def ok(symbol, horizon):
+        horizons.append(horizon)
+        return {"prediction": {"direction": "down", "prob_up": 0.31},
+                "features": {}, "options_signal": {"action": "PUT"}}
+
+    _tick_env(monkeypatch, ok)
+    lines = autorefresh.run_day_call(
+        datetime(2026, 12, 24, 10, 15, 0, tzinfo=ET), source="cron")
+    assert horizons == ["close"] and any("DAY CALL" in l for l in lines)
+
+
+def test_a_failed_day_call_releases_the_claim_and_alerts_once(datadir, monkeypatch):
+    calls = {"n": 0}
+
+    def boom(symbol, horizon):
+        calls["n"] += 1
+        raise RuntimeError("llm down")
+
+    alerts = _tick_env(monkeypatch, boom)
+    now = datetime(2026, 12, 24, 9, 45, 0, tzinfo=ET)
+    lines = autorefresh.run_day_call(now, source="app")
+    assert any("DAY CALL ^XSP FAILED" in l for l in lines) and len(alerts) == 1
+    assert not autorefresh._lock_path("^XSP", "20261224").exists()
+    autorefresh.run_day_call(now + timedelta(seconds=30), source="app")
+    assert calls["n"] == 2          # retried
+    assert len(alerts) == 1         # alerted once, not per retry
+
+
+def test_the_day_call_key_cannot_collide_with_a_slot_key(datadir):
+    """Both claim through the same lock namespace, so the day key must not be a
+    string a 30-min slot also produces: a day claim would otherwise silence the
+    tape's first slot of the session, or vice versa."""
+    now = datetime(2026, 12, 24, 9, 45, tzinfo=ET)
+    day = autorefresh.day_key(now)
+    assert day == "20261224"
+    assert day != autorefresh.slot_key(now)
+    assert "T" not in day

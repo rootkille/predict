@@ -364,46 +364,27 @@ def fmt_prediction(rec: dict, stats: dict | None = None) -> str:
 
 
 def _is_day_horizon(rec: dict) -> bool:
-    """Does this record describe the DAY rather than a 30-minute slot?
+    """Does this record describe the DAY rather than a 30-minute slot — and
+    is it about TODAY?
 
-    Keyed off the horizon's own target time, not its label string: the label
-    is free text the model can reword, while target_et is computed."""
-    hz = rec.get("horizon") or {}
-    tgt = hz.get("target_et")
-    if not tgt:
+    The "is it the day" half is features.is_day_horizon, the one test; this
+    used to carry its own copy of it and had already drifted from the ticket's.
+    The only thing left here is the created-date half, which is specific to
+    this caller: an evening "tomorrow's close" run aims at the same bell on a
+    different date and is not TODAY's ticket, even though it is a day call."""
+    from . import features as features_mod
+    if not features_mod.is_day_horizon(rec):
         return False
-    try:
-        t = datetime.fromisoformat(tgt)
-    except (TypeError, ValueError):
-        return False
-    from . import config as config_mod
-    d = t.date()
-    if not config_mod.is_trading_day(d):
-        return False
-    cm = config_mod.session_close_min(d)
-    # the target IS the closing bell — not "close-ish", not "long". A 15:30
-    # record two hours before the bell is a slot call, and printing a full
-    # ticket under it would teach the trader to skim past the real one.
-    if t.hour * 60 + t.minute != cm:
-        return False
-    # ...and the record has to actually SPAN the day. A 30-minute slot fired
-    # at 15:33 is clamped to the same bell, so the bell alone is not enough;
-    # the elapsed trading minutes say how much day is being described. The
-    # threshold belongs to features.py, which now prints it in the label —
-    # two copies of it is how the label and the ticket policy come to disagree.
-    try:
-        from . import features as features_mod
-        if float(hz.get("trading_minutes_ahead") or 0) < features_mod.DAY_TICKET_MINUTES:
-            return False
-    except (TypeError, ValueError):
-        return False
-    # and it has to be about TODAY. An evening "tomorrow's close" run aims at
-    # the same bell on a different date and is not today's ticket.
     try:
         created = datetime.fromisoformat(rec.get("created_at") or "")
     except (TypeError, ValueError):
         return False
-    return created.date() == d
+    tgt = (rec.get("horizon") or {}).get("target_et")
+    try:
+        t = datetime.fromisoformat(str(tgt))
+    except (TypeError, ValueError):
+        return False
+    return created.date() == (t.date() if t.tzinfo else t.replace(tzinfo=ET).date())
 
 
 def fmt_ticket(t: dict) -> str:
