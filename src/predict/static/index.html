@@ -559,6 +559,11 @@
       </div>
     </div>
     <div class="ticket-risk" id="tk-risk" style="display:none"></div>
+    <!-- What the market is charging. The three steps above answer HOW; this
+         answers SHOULD, and its honest content is that no edge has been
+         demonstrated — so it prints the price and the vol gap, not a verdict.
+         Shown on a SKIP day too, which is when the number matters most. -->
+    <div class="ticket-block" id="tk-charge" style="display:none"></div>
     <div class="ticket-block" id="tk-block" style="display:none"></div>
   </div>
 
@@ -1383,6 +1388,46 @@ async function loadTicket() {
     if (!res.ok) return;
     renderTicket(await res.json());
   } catch (e) { /* the ticket is an addition; the page still works without it */ }
+  loadAnalysis();
+}
+
+/* What the market is charging, and whether this app can claim an edge on it.
+   The ticket's three steps answer how to trade; this is the should, and the
+   honest answer measured so far is that no edge has been demonstrated. So it
+   prints the price and the gap between the app's vol and the market's, and it
+   says plainly that neither is a recommendation. Loaded with the ticket
+   because it composes the same chain slice, which is cached for 120s. */
+async function loadAnalysis() {
+  try {
+    const res = await fetch('/api/analysis?symbol=' + encodeURIComponent(state.symbol));
+    if (!res.ok) return;
+    renderAnalysis(await res.json());
+  } catch (e) { /* the panel is an addition; the ticket still works */ }
+}
+
+function renderAnalysis(a) {
+  const el = $('tk-charge');
+  if (!el) return;
+  const side = (a.vol && a.vol.side) || 'CALL';
+  const c = ((a.charge || {})[side]) || null;
+  const bits = ['<b>market charge</b>'];
+  if (c) {
+    bits.push(esc(side) + ' ' + c.strike + ' · ' + usd(c.mid_x100) + ' mid');
+    if (c.quoted_spread_pct != null) bits.push(c.quoted_spread_pct + '% quoted spread');
+    if (c.market_iv_pct != null)
+      bits.push('market IV ' + Number(c.market_iv_pct).toFixed(1) + '%');
+  } else {
+    bits.push('no live chain — what the market charges is unknown');
+  }
+  const v = a.vol || {};
+  if (v.gap_pp != null && v.app_annualized_pct != null) {
+    bits.push('app vol ' + v.app_annualized_pct + '% annualized, ' +
+      (v.gap_pp > 0 ? v.gap_pp + 'pp above' : (-v.gap_pp) + 'pp below') +
+      ' the market');
+  }
+  el.style.display = 'block';
+  el.innerHTML = bits.join(' · ') +
+    '<div style="margin-top:4px;opacity:.85">' + esc(a.stance_note || '') + '</div>';
 }
 
 /* The open bet, on the tracking card itself. Question 3 of the trading

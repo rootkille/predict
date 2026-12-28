@@ -174,6 +174,27 @@ for (const [name, c] of Object.entries(cases)) {
     };
   } catch (e) { out.errors.push(name + ': ' + e.message); }
 }
+// the market-charge strip: what it prints with a chain, and with none
+const AN = {
+  symbol: '^XSP', stance: 'priced_no_edge', edge_proven: false,
+  stance_note: "the market's price is shown in full; nothing here establishes an edge",
+  vol: { app_annualized_pct: 10.75, gap_pp: 3.31, side: 'CALL',
+         sides: { CALL: { market_iv_pct: 7.44, gap_pp: 3.31 } } },
+  charge: { CALL: { side: 'CALL', strike: 739, mid_x100: 110,
+                    quoted_spread_pct: 2.7, market_iv_pct: 7.44 } },
+};
+try {
+  renderAnalysis(AN);
+  out.analysis = { display: store['tk-charge'].style.display,
+                   text: strip(store['tk-charge'].innerHTML) };
+} catch (e) { out.errors.push('analysis: ' + e.message); }
+try {
+  renderAnalysis({ symbol: '^XSP', stance: 'unpriceable',
+                   stance_note: 'the chain is unreachable',
+                   charge: null, vol: {} });
+  out.analysis_no_chain = { text: strip(store['tk-charge'].innerHTML) };
+} catch (e) { out.errors.push('analysis_no_chain: ' + e.message); }
+
 // the tracking card's position line, with and without a bet on the table
 try {
   renderTrackPosition(Object.assign({ position: POS }, cases.same_side.payload));
@@ -224,6 +245,18 @@ def test_the_ticket_renderers_run_and_say_what_they_mean(tmp_path):
     # the 743 call ranged 76-115% of its close across five real sessions while
     # quoting a 5% spread, so the spread alone understates the fill risk ~20x
     assert "swings it ~124% of the premium" in c["same_side"]["step2"]
+
+    # the market-charge strip prints the price AND the vol gap, and must never
+    # read as a recommendation — the app has not demonstrated an edge
+    a = out["analysis"]
+    assert a["display"] == "block"
+    assert "market charge" in a["text"]
+    assert "CALL 739" in a["text"]
+    assert "$1.10 mid" in a["text"]
+    assert "market IV 7.4%" in a["text"]
+    assert "app vol 10.75% annualized, 3.31pp above the market" in a["text"]
+    # no chain: it says the price is unknown rather than printing a model number
+    assert "what the market charges is unknown" in out["analysis_no_chain"]["text"]
 
     # a bridge is live but derived, so it is marked and NOT styled as stale —
     # while a prior session's close is the worst case and must shout. 743.09 on

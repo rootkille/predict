@@ -345,6 +345,10 @@ def bid(side: str, chain: dict | None, spot: float | None,
         "spread_pct": spread_pct,
         "swing_pct": swing_pct,
         "volume": row.get("volume"),
+        # The IV you are PAYING, not the one we model. Carried through to the
+        # analysis panel so the app's vol estimate can be set beside the
+        # market's instead of being compared to itself.
+        "iv": row.get("iv"),
         "quoted_at": chain.get("fetched_at"),
         # the same instant as New York wall clock, because "18:00Z" next to a
         # "quoted" label reads as a stale price when it is six minutes old

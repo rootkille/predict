@@ -665,6 +665,26 @@ def api_ticket(symbol: str):
         return _fail("GET /api/ticket", e)
 
 
+@app.get("/api/analysis")
+def api_analysis(symbol: str):
+    """What the market is charging, and whether the app can claim an edge on
+    it. Read-only by construction: no Telegram, no broker, no writes.
+
+    This is the panel that answers *should*, which the ticket deliberately
+    does not. It composes the ticket rather than re-fetching the chain, and it
+    always reports edge_proven=False — the two data investigations behind it
+    both came back negative, and a panel that could upgrade itself would be
+    claiming an edge it has not measured."""
+    symbol = symbol.strip().upper()
+    if not symbol:
+        raise HTTPException(status_code=400, detail="symbol is required")
+    try:
+        from . import analysis as analysis_mod
+        return analysis_mod.build(symbol)
+    except Exception as e:
+        return _fail("GET /api/analysis", e)
+
+
 @app.get("/api/options")
 def api_options():
     """Options layer dashboard: settings, paper stats, open positions,
