@@ -127,6 +127,75 @@ SPXW quotes. That is a real sample of real spreads, it costs nothing to try, and
 if it says the spreads eat the edge then the hunt ends for the price of a
 signup.
 
+## The keys on hand, tested 2026-12-28
+
+Five keys were added to `.env` (mode 0600, gitignored, and `.env.*` added to
+`.gitignore` so a backup cannot be committed). Every verdict below is from a
+live request, not from a vendor's marketing page.
+
+### MASSIVE — the useful one
+
+Free tier, 5 requests per minute. Three of four probes returned real data:
+
+| Probe | Result |
+|---|---|
+| Stock EOD bars (`/v2/aggs/ticker/SPY/...`) | 200 |
+| Option contract reference (`/v3/reference/options/contracts`) | 200, **including `underlying_ticker=XSP`** |
+| **Option daily OHLCV bars** (`/v2/aggs/ticker/O:<contract>/range/...`) | **200, real traded prices** |
+| Option chain snapshot (`/v3/snapshot/options/SPY`) | **403 `NOT_AUTHORIZED` — "not entitled to this data"** |
+
+Two things matter here.
+
+**Real option prices, not model prices.** Every P&L in this repo has priced the
+option with Black-Scholes and then subtracted a made-up friction number. That is
+the single weakest assumption in the whole body of work, and the free tier
+returns actual traded OHLCV on actual contracts — back to about January 2025,
+which is the two-year free-window limit. For XSP specifically, which is the
+instrument being traded, contracts resolve and bars are served.
+
+**Bid and ask is still paywalled.** The snapshot endpoint that carries NBBO is
+the one that returns 403. So the true cost of crossing the spread remains
+unmeasured, and the daily high-minus-low range is not a substitute for it — that
+range is mostly the underlying's move, not the spread. Databento's credit is
+still the only route to real friction.
+
+One trap found the hard way: the `underlying=` parameter on the reference
+endpoint is **silently ignored**. A query for `underlying=XSP` returned Apple
+contracts with a 200. The parameter that works is `underlying_ticker=`. A fetch
+built on the wrong name would have looked successful and backtested AAPL.
+
+### TIINGO — works, no options
+
+Daily EOD OHLCV with adjusted prices for stocks and ETFs, 200 on the first
+try. No options endpoints. Its value here is as a sturdier source of index and
+ETF history than yfinance, which has already caused two problems in this repo —
+a missing `XSP` symbol and the 2026-02-06 VIX disagreement above.
+
+### ALPHAVANTAGE — free key, options gated
+
+`GLOBAL_QUOTE` returns data. `HISTORICAL_OPTIONS` returns the upsell:
+
+    "You may subscribe to any of the premium plans ... to instantly unlock all
+     premium endpoints"
+
+So the "15+ years of option history" on their site is behind a paywall and the
+free allowance is 25 requests a day. Not useful for this hunt.
+
+### ITICK — dead
+
+401 `Invalid API key in request` on every endpoint tried. The header name is
+correct — `token` produces "Invalid API key" where every other header produces
+"Missing API key", so the request is authenticated-as-attempted and the key
+itself is rejected. Probably expired or never activated. Note it has no options
+endpoints in any case: stocks, indices, forex, crypto, futures, funds, news.
+
+### NTFY — works, and already in use
+
+The topic is live and currently holds a message titled "Overnight: 7 items on
+your stocks". Something is already publishing to it. Not market data; useful as
+a notification channel for the app, and a reminder that whatever is posting
+there is not this repo.
+
 ## What to do with this
 
 In order of cost:
@@ -134,13 +203,25 @@ In order of cost:
 1. **Free, today.** Replace the yfinance vol fetch with the Cboe CSVs. Thirty-six
    years of VIX, a term structure, and VVIX, for no money and no signup. This
    reopens the implied-vol question on a sample that contains a crash.
-2. **Free, today.** Build the analysis-tool half. Nothing in it is blocked on
+2. **Free, today.** Replace Black-Scholes with Massive's real option bars for the
+   two years they cover, XSP included. This is the weakest assumption in the
+   existing P&L work and it can be fixed without money.
+3. **Free, today.** Build the analysis-tool half. Nothing in it is blocked on
    data — the direction read, the vol read, the option pricing and the broker
    mirror all already run.
-3. **$0 to try, then maybe more.** Databento's credit, to price real spreads on
-   SPXW for a few months. This is the only thing that can settle the friction
-   question, and it settles it downward as readily as upward.
-4. **Not recommended.** A $40/month subscription against a $200 account.
+4. **$0 to try, then maybe more.** Databento's credit, to price real spreads on
+   SPXW for a few months. The only thing that can settle the friction question,
+   and it settles it downward as readily as upward.
+5. **Not recommended.** A $40/month subscription against a $200 account.
 
-Step 1 changes a number already in the repo. Step 2 changes what the app is for.
-Step 3 is the only one that needs money, and only if the credit runs out.
+**The order, and why.** Data first, product second — but not because the product
+matters less. Steps 1 and 2 can each *change what the analysis tool should say*.
+If thirty-six years of VIX turns up a conditional slice with an edge, the tool
+has to surface that slice rather than a generic vol read; if real option bars
+show the spread eats the trade, the tool's job becomes showing you what the
+market is charging rather than recommending a trade. Building the interface
+before either answer would mean building it twice.
+
+Steps 1 and 2 are also the cheap ones and the decisive ones, and they are
+independent of each other — different sources, different files, no shared state.
+Step 3 follows.
