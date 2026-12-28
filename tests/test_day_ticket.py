@@ -226,14 +226,31 @@ def test_the_worst_case_is_the_premium_plus_friction():
 
 
 def test_friction_is_the_measured_spread_plus_the_configured_commission():
+    """The setting is cents per CONTRACT, the spread is cents per SHARE, so the
+    two only meet after a division by 100. Reading the setting as per-share made
+    the default 130 land as $130 of friction on a ~$165 contract, and the cost
+    floor rejected every ticket — the trade was untradeable on its own terms.
+    $1.30 of commission on a 40c spread is 41c, not $170."""
     cfg = dict(CFG, commission_rt_x100=130.0)
     b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
     x = ticket.exit_plan("CALL", 740.0, 0.50, b, cfg, NOON)
-    assert x["friction_x100"] == 40 + 130      # 40c spread + $1.30 commission
+    assert x["friction_x100"] == round(40 + 130 / 100)   # 40c + $1.30/100 sh
 
     zero = dict(cfg, commission_rt_x100=0.0)
     x2 = ticket.exit_plan("CALL", 740.0, 0.50, b, zero, NOON)
     assert x2["friction_x100"] == 40
+
+
+def test_the_commission_setting_is_scaled_by_the_contract_multiplier():
+    """Pin the conversion directly: a 100x commission is a 100x friction
+    contribution, never a 10000x one. Written against the constant so the test
+    follows the code if CONTRACT_MULT ever changes."""
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    for cents in (0.0, 65.0, 130.0, 650.0):
+        x = ticket.exit_plan("CALL", 740.0, 0.50, b,
+                             dict(CFG, commission_rt_x100=cents), NOON)
+        assert x["friction_x100"] == pytest.approx(
+            round(40 + cents / ticket.CONTRACT_MULT), abs=1)
 
 
 def test_breakeven_is_the_friction_in_index_points():
@@ -311,8 +328,15 @@ def test_the_edge_gate_asks_the_right_question(monkeypatch, tmp_path):
     assert t["edge_check"]["gain_x100"] == 185
     assert t["edge_check"]["friction_x100"] == 40
 
-    # with a commission that eats the move, the same ticket is not tradeable
-    t2 = ticket.build("^XSP", NOON, cfg=dict(cfg, commission_rt_x100=400.0))
+    # The shipped default must survive the gate: $1.30 round trip against a
+    # $185 1σ move is noise, and a ticket that rejects it is mis-scaled.
+    t1 = ticket.build("^XSP", NOON, cfg=dict(CFG, commission_rt_x100=130.0))
+    assert t1["tradable"] is True
+
+    # A commission that eats the move does block it — $400 a contract, which no
+    # retail broker charges. The lever is deliberately absurd because the point
+    # is that the gate is live, not that friction can realistically do this.
+    t2 = ticket.build("^XSP", NOON, cfg=dict(cfg, commission_rt_x100=40000.0))
     assert t2["tradable"] is False
     assert any("does not pay for itself" in r for r in t2["reasons"])
 

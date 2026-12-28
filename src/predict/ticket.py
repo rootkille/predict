@@ -396,7 +396,15 @@ def exit_plan(side: str, spot: float | None, sigma_pct: float | None,
     spread_x100 = bid_out.get("ask_x100", 0) - bid_out.get("bid_x100", 0)
     comm_x100 = cfg.get("commission_rt_x100")
     comm_x100 = COMMISSION_RT_X100 if comm_x100 is None else float(comm_x100)
-    friction_x100 = round(spread_x100 + comm_x100)
+    # The setting is cents per CONTRACT, which is what a broker statement shows
+    # ("$0.65 a leg"); everything above is cents per SHARE, because the chain
+    # quotes per share. A contract is CONTRACT_MULT shares, so the setting has
+    # to come down by that factor before it can be added to a spread. Without
+    # the conversion the default 130 lands as $130 of friction on a ~$165
+    # contract, the cost floor rejects every ticket the verdict lets through,
+    # and the 79% figure in COMMISSION_RT_X100's comment becomes true for the
+    # wrong reason.
+    friction_x100 = round(spread_x100 + comm_x100 / CONTRACT_MULT)
 
     # worth at the take-profit / at the cut, holding delta and time value
     # roughly put (delta rises into the move, theta takes some back)
