@@ -80,11 +80,17 @@ def probe_model(timeout: float = 8) -> str:
     if not models:
         raise RuntimeError("oMLX is up but serving no models")
     wanted = config.OMLX_MODEL
-    if wanted and wanted not in models:
-        # Up, but not the model the prompts and the calibration assume. Worth
-        # saying out loud rather than silently analysing on a different brain.
-        raise RuntimeError(
-            f"oMLX is up but does not serve {wanted!r} (serving {models[0]!r})")
+    if wanted:
+        if wanted not in models:
+            # Up, but not the model the prompts and the calibration assume.
+            # Worth saying out loud rather than silently analysing on a
+            # different brain.
+            raise RuntimeError(
+                f"oMLX is up but does not serve {wanted!r} (serving {models[0]!r})")
+        # Answer with what the app will actually run. With a pin set the first
+        # listed model is routinely a different one, and a health page naming
+        # the model nobody is using is worse than one naming none.
+        return wanted
     return models[0]
 
 

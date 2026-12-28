@@ -107,6 +107,17 @@ def test_probe_model_still_refuses_a_pin_the_server_does_not_have(
     assert "Brain-A" in str(ei.value)   # what is actually running
 
 
+def test_probe_reports_the_pin_and_not_whatever_lists_first(fresh, serving,
+                                                           monkeypatch):
+    """/api/health shows this string next to the app's other vitals. With a pin
+    set the first listed model is a different one, so returning models[0] made
+    the health page name a brain the app was not using — the same class of
+    wrong as a log line that says the bot is idle while it trades."""
+    monkeypatch.setattr(config, "OMLX_MODEL", "Brain-B")
+
+    assert llm.probe_model() == "Brain-B"
+
+
 def test_probe_model_does_not_cache_what_it_found(fresh, serving, monkeypatch):
     """A health check must not become the thing that decides what the app
     believes about itself."""
