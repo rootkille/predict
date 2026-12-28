@@ -931,3 +931,120 @@ def test_a_day_aimed_at_tomorrow_is_still_a_day_call(settings_file, paper_file):
                    target="2026-12-28T16:00:00-05:00", tmin=390)
     assert options.evaluate(tonight)["is_day"] is True
     assert options.maybe_open(tonight, "predictions/tonight.json") is not None
+
+
+# ------------------------------------------------------------- HTML safety
+# verdict_line() emits HTML for Telegram's parse_mode. A single literal "<" in
+# interpolated DATA makes the server reject the entire message, and _post()
+# swallows the 400 — so the prediction is stored, the verdict is computed, and
+# the group never hears about it. That is how the 13:45 run on 2026-12-28 went
+# out unread: its gate line was "move 0.14% < 0.15% cost floor".
+#
+# These assert a PROPERTY over the finished string rather than one field at a
+# time, so a field added later without escaping fails here too.
+
+import re
+
+_TAG = re.compile(r"</?(?:b|i|u|s|em|strong|a|code|pre|blockquote|"
+                  r"tg-spoiler|span|br)\b[^>]*>", re.IGNORECASE)
+
+
+def _stray_angles(text: str) -> list[int]:
+    """Offsets of every '<' that does not open a tag Telegram accepts."""
+    return [m.start() for m in re.finditer(r"<(?![A-Za-z/])", _TAG.sub("", text))]
+
+
+_HOSTILE = "move < 0.15% & VIX1D > 15 cap"
+
+
+def _sig(**over):
+    sig = {"action": "SKIP", "reasons": [], "waived": [], "side": "call"}
+    sig.update(over)
+    return sig
+
+
+def test_a_gate_reason_cannot_break_the_message(settings_file):
+    """The bug as it happened: the cost-floor gate's own wording carries a
+    '<', and the whole 🎯 message died on it."""
+    rec = _rec(prob=0.50)
+    rec["options_signal"] = _sig(reasons=[_HOSTILE])
+
+    line = options.verdict_line(rec)
+
+    assert _HOSTILE not in line                      # escaped, not passed through
+    assert "&lt;" in line and "&gt;" in line and "&amp;" in line
+    assert _stray_angles(line) == []
+    # escaping the ampersands FIRST is the order that matters: escape "<" after
+    # "&" and the "&" inside "&lt;" gets escaped again, so the trader reads
+    # "&amp;lt;" where the message meant "<". No stray angle, so the check
+    # above passes — this is the only thing that catches it.
+    assert "&amp;lt;" not in line and "&amp;gt;" not in line
+
+
+def test_a_waiver_note_cannot_break_the_message(settings_file):
+    """Waivers render on BOTH branches — under a SKIP and beside a trade — and
+    both were interpolating raw."""
+    skip = _rec(prob=0.50)
+    skip["options_signal"] = _sig(waived=[_HOSTILE])
+    assert _stray_angles(options.verdict_line(skip)) == []
+
+    trade = _rec(prob=0.62)
+    trade["options_signal"] = _sig(action="CALL", side="call", waived=[_HOSTILE])
+    assert _stray_angles(options.verdict_line(trade)) == []
+
+
+def test_the_prose_fields_cannot_break_the_message(settings_file):
+    """bid_line and event_gap are free text too. One property, every site."""
+    rec = _rec(prob=0.62)
+    rec["options_signal"] = _sig(
+        action="CALL", side="call", bid_line=_HOSTILE, event_gap=_HOSTILE)
+
+    line = options.verdict_line(rec)
+
+    assert _HOSTILE not in line
+    assert _stray_angles(line) == []
+
+
+def test_an_already_escaped_value_is_not_escaped_twice(settings_file):
+    """The other half. Reasons are also stored raw in the record and read back
+    as plain text, so a value that arrives pre-escaped must come out readable —
+    double escaping would show the trader '&amp;lt;'."""
+    rec = _rec(prob=0.50)
+    rec["options_signal"] = _sig(reasons=["plain & simple"])
+
+    line = options.verdict_line(rec)
+
+    assert "&amp;" in line          # the bare & is escaped once...
+    assert "&amp;amp;" not in line  # ...and never twice
+
+
+def test_the_cost_gate_proof_line_cannot_break_the_message(settings_file):
+    """real_check.note is prose written by the cost maths, not a number."""
+    rec = _rec(prob=0.62)
+    rec["options_signal"] = _sig(
+        action="CALL", side="call",
+        real_check={"passes": True, "gain_x100": 12, "delta": 0.5,
+                    "required_x100": 8, "note": _HOSTILE})
+
+    line = options.verdict_line(rec)
+
+    assert _HOSTILE not in line
+    assert _stray_angles(line) == []
+
+
+def test_the_in_budget_verdict_cannot_break_the_message(settings_file):
+    """The failing in-budget branch spells the comparison as a literal '<',
+    which is the same character that killed the 13:45 message — here baked
+    into the template rather than the data."""
+    rec = _rec(prob=0.62)
+    rec["options_signal"] = _sig(
+        action="CALL", side="call",
+        budget={"in_budget": True, "side": "call", "strike": 740.0,
+                "unit": 1.10, "mid_x100": 110, "delta": 0.5,
+                "gain_x100": 12, "required_x100": 130, "sell_x100": 122,
+                "passes": False, "volume": 100})
+
+    line = options.verdict_line(rec)
+
+    assert "cost gate" in line
+    assert _stray_angles(line) == []

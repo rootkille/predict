@@ -639,6 +639,23 @@ def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
     }
 
 
+def _h(s) -> str:
+    """Escape a value on its way into an HTML message.
+
+    verdict_line() emits HTML — it wraps its own labels in <b> — but most of
+    what it interpolates is data: gate reasons, waiver notes, the event gap.
+    A reason carrying a literal "<" makes Telegram reject the WHOLE message,
+    and _post() swallows the 400, so the prediction is stored, the verdict is
+    computed, and the group simply never hears about it. Escaping happens here
+    rather than at the call site because these strings are also stored raw in
+    the record and read back as plain text by the dashboard.
+
+    Duplicated from telegram._esc rather than imported: telegram imports
+    options, so importing it back here would close the cycle.
+    """
+    return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def verdict_line(rec: dict) -> str:
     """One-line plain-text verdict for the 🎯 Telegram message.
 
@@ -660,12 +677,12 @@ def verdict_line(rec: dict) -> str:
         # graded after are one number).
         out = ["⏸ <b>NO TRADE · SKIP</b>"]
         for r in (sig["reasons"] or [])[:3]:
-            out.append(f"gate ✗ {r}")
+            out.append(f"gate ✗ {_h(r)}")
         # ...and the gates that fired and were let go. Without these the SKIP
         # reads as though the news detector never ran, when in fact it fired
         # and the digest's composition read decided not to hold.
         for w in (sig.get("waived") or [])[:2]:
-            out.append(f"gate ~ {w}")
+            out.append(f"gate ~ {_h(w)}")
         oc = sig.get("override_cost_x100")
         if oc:
             out.append(f"overriding the SKIP: ${oc}/ct at risk (model prem basis)")
@@ -721,14 +738,14 @@ def verdict_line(rec: dict) -> str:
     # the bid instruction — derived from the real spread, no invented knobs:
     # limit at mid, never through the ask, walk up at most half the spread
     if sig.get("bid_line"):
-        line += f"\nbid: {sig['bid_line']}"
+        line += f"\nbid: {_h(sig['bid_line'])}"
     # the gate's proof line when it PASSED on a real contract: the 1σ gain
     # (ATM delta) that has to cover the chain cost — the same math that
     # SKIPs when it fails, shown so the trader can audit the verdict
     rc = sig.get("real_check")
     if rc and rc.get("passes"):
         line += (f"\ncost ✓: 1σ gain ~${rc['gain_x100']}/ct (delta {rc['delta']})"
-                 f" covers ${rc['required_x100']}/ct — {rc['note']}")
+                 f" covers ${rc['required_x100']}/ct — {_h(rc['note'])}")
     # THE TWO NUMBERS — the buy ceiling and the sell floor, in $/contract,
     # both derived (no knobs): buy = the chain mid (what the REAL contract
     # costs; the model premium when no chain reached the record); sell = buy
@@ -761,8 +778,8 @@ def verdict_line(rec: dict) -> str:
             if bg.get("delta") is not None and bg.get("gain_x100") is not None:
                 verdict = (f" ≥ ${bg['required_x100']} ✓ · buy ≤ ${bg['mid_x100']}"
                            f" · sell ≥ ${bg['sell_x100']}" if bg.get("passes")
-                           else f" < ${bg['required_x100']} ✗ cost gate — shown,"
-                                f" not recommended")
+                           else f" &lt; ${bg['required_x100']} ✗ cost gate —"
+                                f" shown, not recommended")
                 line += f"{head} · Δ{bg['delta']} · 1σ gain ${bg['gain_x100']}" + verdict
             else:
                 line += f"{head} · delta n/a — verify w/ broker"
@@ -778,14 +795,14 @@ def verdict_line(rec: dict) -> str:
     # calendar is a hand-maintained table with an end date; a horizon past it
     # is ungated, and the verdict has to say so rather than look clear.
     if sig.get("event_gap"):
-        line += f"\nℹ️ {sig['event_gap']}"
+        line += f"\nℹ️ {_h(sig['event_gap'])}"
     # A gate that fired and was released is a risk the verdict is carrying, so
     # the trade branch says so too. A waiver the trader cannot see is
     # indistinguishable from a gate that never ran — and on a 30-minute
     # headline-driven index that is the difference between an informed entry
     # and an unknown one.
     for w in (sig.get("waived") or [])[:2]:
-        line += f"\nℹ️ gate ~ {w}"
+        line += f"\nℹ️ gate ~ {_h(w)}"
     # tenor honesty: the model premium prices 30 minutes; the chain contract
     # runs to its expiry. When the two disagree materially, say so BEFORE
     # entry instead of letting the trader discover it in the fill.
