@@ -249,8 +249,18 @@ def _signalbot_loop() -> None:
         refuses, and the day continues with a DATA WARNING.
     """
     import time as _time
-    print("[signalbot] thread started — off until settings.signalbot.enabled "
-          "is turned on", flush=True)
+    # Read the switches at startup rather than printing a fixed line. "Off until
+    # you turn it on" is wrong the moment they are on, and a log that says the
+    # bot is idle while it is trading is worse than no log: the next person to
+    # read this container's output will believe it.
+    try:
+        from . import settings as _st
+        _sb = _st.signalbot()
+        print(f"[signalbot] thread started — enabled={_sb['enabled']} "
+              f"notify={_sb['notify']}", flush=True)
+    except Exception as e:
+        print(f"[signalbot] thread started — switches unreadable: {e}",
+              flush=True)
     while True:
         _time.sleep(30)
         try:
