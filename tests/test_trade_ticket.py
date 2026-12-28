@@ -12,7 +12,7 @@ Contract under test (the −$60 field case produced it):
   - A news burst discloses its composition (digest class / source spread)
     instead of asserting an "active news event" the digest itself refuted.
 """
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 
 import pandas as pd
 import pytest
@@ -365,12 +365,24 @@ def test_morning_brief_labels_the_lean_as_not_a_trade(settings_file):
 # The trader's stated ceiling (2026-12-24): $1.25/share = $125/contract. The
 # Dec-24 ATM chain ($138-$208/ct) sits ABOVE it, so every trade ticket also
 # quotes the best strike that FITS — with its own cost-gate verdict.
+#
+# THE DATES HERE ROLL, AND THEY MUST. budget_quote rejects an expired chain, and
+# evaluate() calls it with no `now`, so it reads the wall clock. This fixture was
+# pinned to 2026-12-28 and took two tests down on the day that date arrived —
+# not because anything regressed, but because a calendar did. The PRICES are the
+# thing under test; the calendar is not, so it is derived from today and the
+# reference clock sits four days behind it, which keeps the days-to-expiry (and
+# therefore every price assertion below) identical on any day this runs.
+
+_TODAY = date.today()
+_EXPIRY = (_TODAY + timedelta(days=4)).isoformat()
+
 
 def _budget_chain():
-    """Dec-24-shaped slice: the ATM call sits ABOVE the ceiling; the 743C
-    fits it; a zero-volume far strike exists for the ⚠ path."""
-    return {"symbol": "^XSP", "expiry": "2026-12-28", "spot_ref": 742.0,
-            "fetched_at": "2026-12-24T18:00:00+00:00",
+    """A shaped slice: the ATM call sits ABOVE the ceiling; the 743C fits it; a
+    zero-volume far strike exists for the ⚠ path. Expiry rolls with today."""
+    return {"symbol": "^XSP", "expiry": _EXPIRY, "spot_ref": 742.0,
+            "fetched_at": f"{_TODAY.isoformat()}T18:00:00+00:00",
             "source": "yahoo-chain",
             "rows": [
                 {"strike": 742.0, "side": "call", "bid": 2.02, "ask": 2.14,
@@ -384,7 +396,9 @@ def _budget_chain():
             ]}
 
 
-_NOW = datetime(2026, 12, 24, 15, 0, tzinfo=timezone(timedelta(hours=-5)))
+# Four days behind the fixture's expiry, as the original Dec-24/Dec-28 pair was.
+_NOW = datetime.combine(_TODAY, time(15, 0),
+                        tzinfo=timezone(timedelta(hours=-5)))
 
 
 def test_budget_quote_picks_closest_atm_within_budget():

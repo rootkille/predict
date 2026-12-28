@@ -95,11 +95,16 @@ def load_bars(symbol: str, years: int, target: str = "open_close"):
 
     Both are reported because a rule that fails one and passes the other is a
     different finding from a rule that fails both."""
+    import math
+
     import yfinance as yf
     h = yf.Ticker(symbol).history(period=f"{years}y", interval="1d")
     h = h.dropna(subset=["Open", "Close"])
     closes_all = [float(x) for x in h["Close"]]
+    opens_all = [float(x) for x in h["Open"]]
     bars = []
+    # open->close log returns, built incrementally so bar i's list stops at i-1
+    prior_oc: list[float] = []
     for i in range(1, len(h)):
         o, c = float(h["Open"].iloc[i]), float(h["Close"].iloc[i])
         if target == "close_close":
@@ -113,7 +118,16 @@ def load_bars(symbol: str, years: int, target: str = "open_close"):
             "actual": D.UP if c > ref else (D.DOWN if c < ref else D.NONE),
             # PRIOR closes only: everything up to and including bar i-1
             "prior": closes_all[:i],
+            # and the prior INTRADAY moves, on the same cut-off. A position held
+            # from the open to the bell is priced off intraday vol, which is
+            # materially smaller than close-to-close: the overnight gap is inside
+            # the second number and outside the first. Using close-to-close vol
+            # to price an intraday option overcharges the premium and books that
+            # overcharge as a loss.
+            "prior_oc": list(prior_oc),
         })
+        if o > 0 and c > 0:
+            prior_oc.append(math.log(c / o))
     return bars
 
 
