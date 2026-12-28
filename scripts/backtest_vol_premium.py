@@ -73,10 +73,13 @@ WHAT THE ANSWER WAS (10 years, ^SPX, run 2026-12-28)
     $406) and "cheaper half" (-$244 +/- $268) — are within two standard errors
     of zero, and a slice indistinguishable from break-even is not an edge.
 
-    Separately, and decisively for a $200 account: an ATM one-day straddle on
-    ^SPX costs about $63.50 a share, so roughly $635 per XSP contract pair. The
-    trade this script models could not be taken at the intended size even if
-    the answer had been yes.
+    Separately, and decisively for a $200 account, the size of the thing. An
+    ATM one-day straddle on ^XSP (743.09 on 2026-12-24) costs about $5.31 a
+    share at the mean ^VIX1D of 14.51, or $472 at the median of 12.89 — call it
+    $470 to $530 per contract pair, two and a half times the intended budget.
+    On ^SPX proper (7430.93) the same position is $4,936 at the mean. So this
+    trade could not be taken at the intended size even if the answer had been
+    yes, which is worth knowing before spending another week on it.
 
 Usage:  python scripts/backtest_vol_premium.py [--years 10] [--friction 0.22]
 """
