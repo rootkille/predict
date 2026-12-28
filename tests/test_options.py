@@ -416,12 +416,143 @@ def test_verdict_line_theta_and_cost_dollars(settings_file):
     assert "cost ~$" in line and "model — verify bid/ask" in line
 
 
-def test_vol_line_shows_implied_vs_proxy(settings_file):
+def test_the_message_carries_the_action_and_no_analyst_dump(settings_file):
+    """The trader's paste of the 13:56 run had fifteen lines between "what should
+    I do" and the answer. The annualized-vol read, the 85%/max bands and the
+    session board changed no action on any line of it, so they are cut rather
+    than pushed down: a line in a Telegram alert is a line read.
+
+    What must SURVIVE the cut is the one thing the ticket cannot be read
+    without — the 1σ corridor its exit levels are quoted against."""
     from predict import telegram
     msg = telegram.fmt_prediction(_rec(prob=0.62, sigma=0.30), stats={})
-    vol = [l for l in msg.splitlines() if l.startswith("vol (ann)")][0]
-    # 0.30% over 30 trading min -> ~17% annualized; ^VIX1D proxy from _rec
-    assert "implied ~17%" in vol and "^VIX1D 15%" in vol and "RV" not in vol
+    assert "vol (ann)" not in msg, msg
+    assert "85%:" not in msg and "max:" not in msg, msg
+    assert "📋" not in msg, msg
+    assert "1σ" in msg and "±2.2" in msg  # still there: the exit levels need it
+
+
+def test_the_action_is_the_first_line(settings_file):
+    """Line one answers "should I trade this?", before the symbol, the clock and
+    the calibration. The reply was a data dump that made the trader read the
+    whole message to find the verdict on line three."""
+    from predict import telegram
+    call = telegram.fmt_prediction(_rec(prob=0.62), stats={}).splitlines()
+    assert call[0].startswith("📈") and "TRADE CALL" in call[0] and "^XSP" in call[0]
+    put = telegram.fmt_prediction(_rec(prob=0.35), stats={}).splitlines()
+    assert put[0].startswith("📉") and "TRADE PUT" in put[0]
+    skip = telegram.fmt_prediction(_rec(prob=0.50), stats={}).splitlines()
+    assert skip[0].startswith("⏸") and "DO NOTHING" in skip[0]
+    # the symbol/clock header is demoted to line two, not deleted
+    assert "in 30 min" in skip[1] and "→ 10:30 ET" in skip[1]
+
+
+def test_a_skip_does_not_say_no_trade_twice(settings_file):
+    """The action line says "DO NOTHING"; the ticket's own "NO TRADE · SKIP"
+    headline used to repeat it four lines later. The gates and the price of
+    overriding are the part of a SKIP worth printing."""
+    from predict import telegram
+    msg = telegram.fmt_prediction(_rec(prob=0.50), stats={})
+    assert msg.count("NO TRADE") == 0 and "DO NOTHING" in msg
+    assert "gate ✗" in msg  # the reason survives the headline
+    # and the gates are not then explained a second time: "why:" carried the same
+    # news burst the gate line above it already named
+    assert "why:" not in msg
+
+
+def test_direction_and_ticket_come_before_the_context(settings_file):
+    """Which way, then the contract, then the exit — all of it above the analyst
+    context (the point forecast), which is where the direction read used to sit
+    relative to the corridor it was justified by."""
+    from predict import telegram
+    lines = telegram.fmt_prediction(_rec(prob=0.62), stats={}).splitlines()
+    idx = {k: next(i for i, l in enumerate(lines) if k in l)
+           for k in ("P(up)", "@735", "take-profit", "point ")}
+    assert idx["P(up)"] < idx["@735"] < idx["take-profit"] < idx["point "]
+
+
+def test_the_ticket_answers_the_bid_before_the_exit(settings_file, monkeypatch):
+    """The trader asks "what number do I bid" before "when do I sell". On a real
+    chain the ticket printed them the other way round."""
+    from predict import telegram
+    rec = _rec(prob=0.62)
+    rec["options_signal"] = {
+        "action": "CALL", "side": "CALL", "strike": 735, "spot": 735.0,
+        "premium": 2.10, "premium_x100": 210, "cost_pct": 20.0,
+        "est_move_pct": 0.30, "minutes_ahead": 30,
+        "chain": {"bid_x100": 200, "ask_x100": 220, "mid_x100": 210,
+                  "spread_pct": 9.5, "expiry": "2026-12-24"},
+        "bid_line": "limit $2.10 (mid)",
+        "exit_target": 737.21, "exit_stop": 734.12,
+        "reasons": [], "waived": [],
+    }
+    lines = telegram.fmt_prediction(rec, stats={}).splitlines()
+    idx = {k: next(i for i, l in enumerate(lines) if k in l)
+           for k in ("bid:", "take-profit")}
+    assert idx["bid:"] < idx["take-profit"], lines
+
+
+def test_a_news_burst_is_named_once(settings_file):
+    """The 12:01 run named the same burst twice — once as the ticket's waived
+    gate ("news burst 19/60min · 14 sources") and again under why:. A gate that
+    fired and was let go already tells the reader the news fired."""
+    from predict import telegram
+    rec = _rec(prob=0.62, burst=True)
+    # the field wording, not a placeholder: the waived gate and the news verdict
+    # have to share a token for the duplication to be measurable
+    rec["news_velocity"]["verdict"] = "BURST: 19 headlines in 60 min across 14 sources"
+    rec["options_signal"] = {
+        "action": "CALL", "side": "CALL", "strike": 735, "spot": 735.0,
+        "premium": 2.10, "premium_x100": 210, "cost_pct": 20.0,
+        "est_move_pct": 0.30, "minutes_ahead": 30,
+        "exit_target": 737.21, "exit_stop": 734.12,
+        "reasons": [], "waived": ["news burst 19/60min · 14 sources"],
+    }
+    msg = telegram.fmt_prediction(rec, stats={})
+    assert msg.count("14 sources") == 1, msg
+    # the rest of why: survives — the futures anchor is not in any gate
+    rec["signals"] = {"futures_anchor": "ES futures +0.101%"}
+    assert "futures +0.101%" in telegram.fmt_prediction(rec, stats={})
+
+
+def test_a_record_with_no_verdict_still_says_it_is_not_a_trade(settings_file,
+                                                              monkeypatch):
+    """`fmt_prediction` catches everything around options.evaluate and carries on
+    with sig=None, so there is a path where the message has a direction and no
+    verdict at all. It must say so on line one — the alternative is a message
+    that reads like a trade recommendation and is not one."""
+    from predict import options, telegram
+
+    def boom(*a, **k):
+        raise RuntimeError("chain fetch died")
+
+    monkeypatch.setattr(options, "evaluate", boom)
+    monkeypatch.setattr(options, "_open_position", lambda s: None)
+    lines = telegram.fmt_prediction(_rec(prob=0.62), stats={}).splitlines()
+    assert lines[0].startswith("❓") and "NO VERDICT" in lines[0]
+    assert "no options trade" in lines[0], lines[0]
+    # the direction still goes out — the read survived even if the gate did not
+    assert "P(up)" in telegram.fmt_prediction(_rec(prob=0.62), stats={})
+
+
+def test_the_action_line_does_not_repeat_the_contract(settings_file):
+    """Line 0 says TRADE CALL; line 3 names the contract. A strike on both reads
+    as two different recommendations for the same trade."""
+    from predict import telegram
+    first = telegram.fmt_prediction(_rec(prob=0.62), stats={}).splitlines()[0]
+    assert "@" not in first and "735" not in first, first
+
+
+def test_the_record_line_does_not_repeat_the_calibration_warning(settings_file):
+    """`record: … skill -2% vs naive` restated the warning above it figure for
+    figure. One of the two, never both."""
+    from predict import telegram
+    losing = telegram.fmt_prediction(_rec(prob=0.62),
+                                     stats={"n": 35, "skill_vs_naive": -0.02})
+    assert "below naive" in losing and "record:" not in losing
+    good = telegram.fmt_prediction(_rec(prob=0.62),
+                                   stats={"n": 35, "skill_vs_naive": 0.12})
+    assert "below naive" not in good and "record:" in good
 
 
 def test_fmt_prediction_header_says_clock_once(settings_file):
@@ -432,9 +563,10 @@ def test_fmt_prediction_header_says_clock_once(settings_file):
     rec = _rec(prob=0.62)
     rec["horizon"]["label"] = "today's close (13:00 ET)"
     rec["horizon"]["target_et"] = "2026-12-24T13:00:00-05:00"
-    head = telegram.fmt_prediction(rec, stats={}).splitlines()[0]
+    # line 1, not line 0 — the action line is above it now
+    head = telegram.fmt_prediction(rec, stats={}).splitlines()[1]
     assert head.count("13:00") == 1 and "—" not in head
-    head2 = telegram.fmt_prediction(_rec(prob=0.62), stats={}).splitlines()[0]
+    head2 = telegram.fmt_prediction(_rec(prob=0.62), stats={}).splitlines()[1]
     assert "in 30 min" in head2 and "→ 10:30 ET" in head2
 
 

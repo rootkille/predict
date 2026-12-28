@@ -443,6 +443,11 @@ def test_a_model_below_naive_says_so_near_the_top():
     lines = msg.splitlines()
     assert any("below naive" in l for l in lines[:4]), lines[:4]
     assert "-45%" in msg and "22%" in msg       # and the rate is a rate
+    # one line, and it tells the trader what to do about it. It used to be two
+    # sentences ending "weigh the verdicts below accordingly" — which sits
+    # directly under the action line, where a reader stops reading.
+    warn = next(l for l in lines if "below naive" in l)
+    assert "Discount" in warn, warn
 
     # a model that beats naive does not get to shout about it
     good = telegram.fmt_prediction(rec, stats={"n": 9, "skill_vs_naive": 0.12})
@@ -567,3 +572,27 @@ def test_morning_brief_labels_its_signal_bits():
     i = lines.index("market signals:")
     assert lines[i + 1].startswith("  · ")
     assert lines.index("headlines:") > i
+
+
+def test_the_naive_warning_keeps_both_figures_inside_one_parenthesis():
+    """The direction clause was appended AFTER the ")" that closed the skill
+    figure, so the trader read "(skill -2%), direction 56%)." — a stray
+    bracket trailing a clause the sentence had already placed inside one.
+
+    Asserted as a property rather than by matching the string, so whichever
+    figures are added to this line later, the brackets have to stay balanced
+    and enclosing."""
+    from predict import telegram
+    w = telegram._naive_warning({"n": 35, "skill_vs_naive": -0.02,
+                                 "direction_accuracy": 0.56})
+
+    assert w.count("(") == w.count(")"), w
+    body = w[w.index("(") + 1:w.rindex(")")]
+    assert "skill -2%" in body          # both figures enclosed...
+    assert "direction 56%" in body
+    assert w[w.rindex(")") + 1:].strip().startswith(".")   # nothing stranded
+
+    # and the bracket still balances when there is no direction figure at all
+    thin = telegram._naive_warning({"n": 35, "skill_vs_naive": -0.02})
+    assert thin.count("(") == thin.count(")"), thin
+    assert "direction" not in thin

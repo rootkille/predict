@@ -656,12 +656,17 @@ def _h(s) -> str:
     return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def verdict_line(rec: dict) -> str:
+def verdict_line(rec: dict, with_header: bool = True) -> str:
     """One-line plain-text verdict for the 🎯 Telegram message.
 
     Small-account friendly: premium and exit-plan P&L are printed in
     DOLLARS PER CONTRACT (index points x100), so a <10-contract trader
-    reads the trade in their account's currency, not in index points."""
+    reads the trade in their account's currency, not in index points.
+
+    `with_header=False` drops the "NO TRADE · SKIP" headline and keeps the gates
+    under it. The caller in telegram.py prints its own action line first
+    ("⏸ DO NOTHING — no trade on this read"), so the ticket's headline would be
+    the second time the same words appear in four lines."""
     sig = rec.get("options_signal") or evaluate(
         rec, open_pos=_open_position(rec.get("symbol")))
     if not sig:
@@ -675,7 +680,7 @@ def verdict_line(rec: dict) -> str:
         # (model-premium basis — the same basis the scored counterfactual in
         # scoring.py uses, so the number quoted before entry and the number
         # graded after are one number).
-        out = ["⏸ <b>NO TRADE · SKIP</b>"]
+        out = [] if not with_header else ["⏸ <b>NO TRADE · SKIP</b>"]
         for r in (sig["reasons"] or [])[:3]:
             out.append(f"gate ✗ {_h(r)}")
         # ...and the gates that fired and were let go. Without these the SKIP
@@ -720,6 +725,16 @@ def verdict_line(rec: dict) -> str:
         line += f" · θ {th:+.0f}$/ct/hr" + (" (30-min model basis)" if ch else "")
     if sig.get("hold_since"):
         line += f" · ✋ hold — same bet open since {sig['hold_since']}"
+    # The BID before the EXIT: the trader asks "what number do I bid" before
+    # "when do I sell", and the ticket used to answer them in that reverse order
+    # — exit on the line under the contract, the bid two lines further down. The
+    # two are independent (the exit levels are index points, the bid is a
+    # contract price), so nothing here depends on the order they are printed in.
+    #
+    # the bid instruction — derived from the real spread, no invented knobs:
+    # limit at mid, never through the ask, walk up at most half the spread
+    if sig.get("bid_line"):
+        line += f"\nbid: {_h(sig['bid_line'])}"
     # the "when to sell" answer: take-profit at the 1-sigma level, cut at
     # ~0.4 sigma adverse, out at the target time either way — with the
     # per-contract dollar P&L from spot to each level
@@ -735,10 +750,6 @@ def verdict_line(rec: dict) -> str:
                        f"−${abs(sl_d) * 100:.0f}/ct intrinsic — model)")
         line += (f"\nexit: 🎯 take-profit {tp} · 🛑 cut {sl}"
                  f"{dollars} · ⏱ out at target")
-    # the bid instruction — derived from the real spread, no invented knobs:
-    # limit at mid, never through the ask, walk up at most half the spread
-    if sig.get("bid_line"):
-        line += f"\nbid: {_h(sig['bid_line'])}"
     # the gate's proof line when it PASSED on a real contract: the 1σ gain
     # (ATM delta) that has to cover the chain cost — the same math that
     # SKIPs when it fails, shown so the trader can audit the verdict

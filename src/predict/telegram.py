@@ -140,12 +140,20 @@ def _is_below_naive(stats: dict) -> bool:
 
 def _naive_warning(stats: dict) -> str:
     s = stats or {}
-    return (f"⚠️ <b>below naive</b> — over n={s.get('n')} this model's point "
-            f"forecast is worse than simply repeating the last close "
-            f"(skill {float(s.get('skill_vs_naive'))*100:+.0f}%)"
-            + (f", direction {_pct(s.get('direction_accuracy'))}"
-               if s.get("direction_accuracy") is not None else "")
-            + "). Weigh the verdicts below accordingly.")
+    # Both figures live inside ONE parenthesis. The clause used to be appended
+    # after the ")" that closed the skill figure, which rendered as
+    # "(skill -2%), direction 56%)." — a stray close-bracket after a clause the
+    # reader has already been told is inside the bracket.
+    inner = f"skill {float(s.get('skill_vs_naive'))*100:+.0f}%"
+    if s.get("direction_accuracy") is not None:
+        inner += f", direction {_pct(s.get('direction_accuracy'))}"
+    # One line, imperative. This sat as two sentences ("over n=35 this model's
+    # point forecast is worse than simply repeating the last close ... weigh the
+    # verdicts below accordingly") directly under the action line, which is
+    # where a reader stops reading — so it cost the message its second line to
+    # say "discount what follows" without ever saying what to do about it.
+    return (f"⚠️ <b>below naive</b> — loses to \"repeat the last close\" "
+            f"({inner}, n={s.get('n')}). Discount the ticket below.")
 
 
 # one icon per self-healing controller, so the 🧠 block scans top-down:
@@ -178,6 +186,26 @@ def fmt_prediction_failed(rec: dict) -> str:
         lines.append("the model's written read is in the dashboard and the "
                      "record — it is not graded and is not a trade")
     return "\n".join(lines)
+
+
+def _action_line(rec: dict, action: str | None) -> str:
+    """The first line of the message: what to DO, before anything to read.
+
+    The trader's question is "should I trade this read?", and until 2026-12-28
+    the answer sat on line three under the symbol/clock header and a
+    calibration warning — and on a SKIP the words "NO TRADE" appeared a third
+    time inside the ticket. One line, imperative, no figures: the figures that
+    justify it are underneath, and a first line that has to be qualified is not
+    an answer."""
+    sym = _esc(rec.get("symbol"))
+    if action == "SKIP":
+        return "⏸ <b>DO NOTHING</b> — no trade on this read"
+    if action in ("CALL", "PUT"):
+        # no strike here: the ticket's first line names the contract a line
+        # below, and a strike on both reads as two different recommendations
+        glyph = "📈" if action == "CALL" else "📉"
+        return f"{glyph} <b>TRADE {action} {sym}</b>"
+    return f"❓ <b>NO VERDICT</b> — {sym}, direction only, no options trade"
 
 
 def fmt_prediction(rec: dict, stats: dict | None = None) -> str:
@@ -246,14 +274,19 @@ def fmt_prediction(rec: dict, stats: dict | None = None) -> str:
             stats = scoring.calibration_stats()
         except Exception:
             stats = {}
-    lines = [head]
-    # The running record goes under the header, not at the foot — and only when
-    # it says something that changes how to read the verdict. "skill +12%" is
-    # trivia in a trade alert; "below naive" means every number beneath it is
-    # from a model that has been losing to "repeat the last close", and that
-    # was the last line of the message while the verdict sat at the top.
-    if _is_below_naive(stats or {}):
+    # THE ACTION FIRST. Everything under it earns its place by helping the
+    # trader act on that one line; nothing under it is there to be read.
+    lines = [_action_line(rec, action), head]
+    # The calibration warning stays ABOVE the ticket — being read before the
+    # numbers it discounts is its entire job — but it is one line now instead of
+    # two sentences, and it used to be the last line of the message.
+    below_naive = _is_below_naive(stats or {})
+    if below_naive:
         lines.append(_naive_warning(stats or {}))
+    # Question 1 — which way. Before the ticket, because the ticket's side is
+    # only readable against the probability that produced it.
+    lines.append(f"{arrow} <b>{dirn or '—'}</b>" + prob_txt
+                 + (" <i>(coin flip — no directional edge)</i>" if coin else ""))
     # On the DAY analysis the ticket IS the message's headline: direction →
     # bid → exit, before any of the analyst context. On an intraday slot it
     # is not — a 30-minute call is a timing aid, not a trade plan, and
@@ -265,15 +298,17 @@ def fmt_prediction(rec: dict, stats: dict | None = None) -> str:
             lines.append(fmt_ticket(ticket_mod.build(rec.get("symbol") or "")))
         except Exception:
             pass  # the ticket is an addition; the prediction still goes out
+    # Questions 2 and 3 — what to bid and when to sell — are the ticket. On a
+    # SKIP the action line above already said "do nothing", so the ticket's own
+    # "NO TRADE · SKIP" header would repeat it a line later; the gates and the
+    # price of overriding are the part worth printing.
     try:
         from . import options as options_mod
-        v = options_mod.verdict_line(rec)
+        v = options_mod.verdict_line(rec, with_header=(action != "SKIP"))
         if v:
             lines.append(v)
     except Exception:
         pass
-    lines.append(f"{arrow} <b>{dirn or '—'}</b>" + prob_txt
-                 + (" <i>(coin flip — no directional edge)</i>" if coin else ""))
     spot = snap.get("spot")
     day_chg = f.get("change_pct_from_prev_close")
     sig_pct = snap.get("sigma_pct")
@@ -292,74 +327,51 @@ def fmt_prediction(rec: dict, stats: dict | None = None) -> str:
                          f" ±{pts:.1f} pts{tag}")
         except (TypeError, ValueError):
             pass
-    # pre-trade vol read: the priced move's implied annualized vol vs realized
-    # vol off the tape vs the market's 1-day IV proxy — the buy-vs-sell vol
-    # question BEFORE entry, not only post-hoc in the grade (vol_overpriced)
-    if sig_pct and (rec.get("horizon") or {}).get("trading_minutes_ahead"):
-        try:
-            from . import options as options_mod
-            from . import quality as quality_mod
-            ty = (rec["horizon"]["trading_minutes_ahead"]
-                  / (options_mod.MINUTES_PER_SESSION * options_mod.SESSIONS_PER_YEAR))
-            implied = (float(sig_pct) / 100.0) / ty ** 0.5 * 100.0
-            bits = [f"implied ~{implied:.0f}%"]
-            rv, via = quality_mod.realized_vol_pct(rec.get("symbol"))
-            if rv is not None:
-                bits.append(f"RV ~{rv:.0f}%{(' ' + via) if via else ''}")
-            v1 = ((rec.get("options_signal") or {}).get("vix1d")
-                  or ((rec.get("features") or {}).get("vol_proxies") or {}).get("^VIX1D"))
-            if v1:
-                bits.append(f"^VIX1D {v1:.0f}%")
-            lines.append("vol (ann): " + " · ".join(bits))
-        except Exception:
-            pass
-    # (the verdict ticket itself was placed right under the header — the
-    # trader's order of questions)
-    if p.get("range_85"):
-        lo, hi = p["range_85"]
-        mr = p.get("max_range")
-        line = f"85%: {lo} – {hi}"
-        if mr:
-            line += f" · max: {mr[0]} – {mr[1]}"
-        lines.append(line)
-
+    # ---- CUT, 2026-12-28: the annualized-vol read, the 85%/max bands, the
+    # session board and the record line. Each was defensible alone and the stack
+    # of them was not: the trader's paste of the 13:56 run carried fifteen lines
+    # between "what should I do" and the answer, and not one of those four
+    # changes the action on any of them. They are still computed — the vol read
+    # feeds the post-hoc grade, the bands are validated on the way in, the board
+    # is on the dashboard — they are just not pushed at a phone.
+    #
+    # what STAYS is only what the ticket cannot be read without: the point
+    # forecast and the 1σ corridor above, because every exit level the ticket
+    # quotes is stated in points against that corridor.
     flags = rec.get("validation_flags") or []
     tail = "validator clean" if not flags else f"validator: {len(flags)} fix{'es' if len(flags) > 1 else ''}"
 
-    # one-line "why": news flow + the dominant deterministic signal
-    why_bits = []
-    verdict = (nv.get("verdict") or "").split("—")[0].strip()
-    if verdict:
-        why_bits.append(_esc(verdict[:60]))
-    fa = (rec.get("signals") or {}).get("futures_anchor")
-    if fa:
-        m = re.search(r"([+-][\d.]+)%", fa)
-        if m:
-            why_bits.append(f"futures {m.group(1)}%")
-    why_bits.append(tail)
-    lines.append("why: " + " · ".join(why_bits))
+    # one-line "why" — but only when no gate was printed. On a SKIP the gates
+    # ARE the why, and the news burst they name was appearing twice in one
+    # message ("gate ~ news burst 11/60min · 10 sources", then again under why:).
+    if action != "SKIP":
+        why_bits = []
+        # the same dedupe on the trade branch: a WAIVED news gate is printed by
+        # the ticket, and the 12:01 run named the same burst in both places
+        gated = " ".join(str(x) for x in
+                         ((sig or {}).get("reasons") or [])
+                         + ((sig or {}).get("waived") or []))
+        verdict = (nv.get("verdict") or "").split("—")[0].strip()
+        if verdict and "news" not in gated.lower():
+            why_bits.append(_esc(verdict[:60]))
+        fa = (rec.get("signals") or {}).get("futures_anchor")
+        if fa:
+            m = re.search(r"([+-][\d.]+)%", fa)
+            if m:
+                why_bits.append(f"futures {m.group(1)}%")
+        why_bits.append(tail)
+        lines.append("why: " + " · ".join(why_bits))
+    elif tail != "validator clean":
+        # a SKIP still owes the reader the one thing its gates do not carry:
+        # that the record the verdict was read off had to be repaired.
+        lines.append(f"<i>{_esc(tail)}</i>")
 
-    # intraday horizons get the session scoreboard: where the day stands
-    # (slots done, ✓/✗ so far, 1-sigma corridor to the bell)
-    try:
-        _et = ZoneInfo("America/New_York")
-        _t = datetime.fromisoformat(hz.get("target_et") or "")
-        _c = datetime.fromisoformat(rec.get("created_at") or "")
-        if _c.tzinfo is None:  # stored naive — it's ET wall clock
-            _c = _c.replace(tzinfo=_et)
-        if _t.tzinfo is None:
-            _t = _t.replace(tzinfo=_et)
-        if (_t - _c).total_seconds() <= 4 * 3600:
-            from . import session as session_mod
-            bl = session_mod.board_line(rec.get("symbol"))
-            if bl:
-                lines.append("📋 " + _esc(bl))
-    except Exception:
-        pass
-
-    rl = _record_line(stats or {})
-    if rl:
-        lines.append(_esc(rl))
+    # The record line repeats the calibration warning's skill figure verbatim,
+    # so it prints only when there is no warning above it to repeat.
+    if not below_naive:
+        rl = _record_line(stats or {})
+        if rl:
+            lines.append(_esc(rl))
     return "\n".join(lines)
 
 
