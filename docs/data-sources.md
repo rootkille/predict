@@ -1,0 +1,146 @@
+# Where the data comes from
+
+Researched 2026-12-28 after the implied-vol backtest came back negative and
+named two things it could not do: it had ten years of vol history when thirty-six
+were available, and it priced every option with Black-Scholes instead of with a
+real bid and ask.
+
+Everything marked **verified** was fetched from this machine on that date.
+Everything else is a vendor's own claim and is labelled as such.
+
+## The two gaps this has to close
+
+1. **History.** `backtest_vol_premium.py` ran ten years, and `^VIX1D` — the only
+   index with the right tenor for a one-day position — started 2023-04-24 in
+   yfinance. That is 922 sessions. Enough to say a ratio is near 1.0; not enough
+   to know whether it is near 1.0 *in every regime*.
+2. **Friction.** Every P&L in this repo prices the option at a model value and
+   subtracts a flat $11 or $22 a contract. The real cost of an XSP straddle is
+   its bid-ask spread, which on a one-day ATM option is not small and is not
+   constant. `ticket.py` measures this against a live chain; nothing has ever
+   measured it historically.
+
+## Free, no key, verified working
+
+Cboe publishes daily OHLC for twelve volatility series as plain CSV. No signup,
+no API key, no rate limit encountered. Pattern:
+
+    https://cdn-api.cboe.com/api/global/us_indices/daily_prices/<SYMBOL>_History.csv
+
+Columns are `DATE,OPEN,HIGH,LOW,CLOSE`, dates as `MM/DD/YYYY`.
+
+| Series | Rows | From | To | What it is |
+|---|---|---|---|---|
+| `VIX` | 9,346 | 1990-01-02 | 2026-12-24 | 30-day S&P 500 implied vol |
+| `VVIX` | 5,176 | 2006-03-06 | 2026-12-24 | vol of VIX — a regime detector |
+| `VIX6M` | 4,777 | 2008-01-02 | 2026-12-24 | 6-month leg |
+| `VIX3M` | 4,345 | 2009-09-18 | 2026-12-24 | 3-month leg |
+| `VXN` | 4,351 | 2009-09-14 | 2026-12-24 | Nasdaq-100 |
+| `OVX` | 4,343 | 2009-09-18 | 2026-12-24 | crude oil |
+| `GVZ` | 4,343 | 2009-09-18 | 2026-12-24 | gold |
+| `VXAPL` | 4,012 | 2011-01-07 | 2026-12-24 | Apple |
+| `VXAZN` | 4,012 | 2011-01-07 | 2026-12-24 | Amazon |
+| `VXEEM` | 3,966 | 2011-03-16 | 2026-12-24 | emerging markets |
+| `VIX9D` | 4,019 | 2011-01-04 | 2026-12-24 | 9-day leg |
+| `VIX1D` | 1,160 | 2022-05-13 | 2026-12-24 | 1-day — the honest tenor |
+
+### Does Cboe agree with what the app already uses?
+
+It has to, or switching sources would quietly change every number in the repo.
+Over the 2,515 days both sources cover (2016-12-28 to 2026-12-24), Cboe and
+yfinance `^VIX` agree to a **mean absolute difference of 0.0013** — rounding
+level. Cboe additionally carries **6,830 days** yfinance does not have.
+
+Seven days differ by more than a hundredth, and six of those are 0.05 to 0.11,
+which is a settlement-rounding difference. One is not:
+
+    2026-02-06   Cboe 17.76   yfinance 20.37
+
+That is 2.61 points, 15% apart, on a single date. Neither source is obviously
+wrong from the numbers alone. Whatever replaces the yfinance fetch should
+assert on this date rather than average it away — a backtest that is wrong on
+one day is wrong on that day, and 2026-02-06 sits in the sample the current
+negative result is built from.
+
+`VIXST` (short-term) returns 403. The older
+`cboe.com/publish/scheduledtask/mktdata/datahouse/*.csv` paths are dead: they
+now return a 343 KB HTML app shell with a 200 status, so a naive fetch looks
+like it worked and silently writes HTML into the parser.
+
+### What this buys
+
+**VIX from 1990 rather than 2016.** The negative result in
+`scripts/backtest_vol_premium.py` rests on a sample that begins 2016-12-28 and
+therefore contains no crash. Thirty-six years contains 2000-02, 2008-09, 2011,
+2018Q4, 2020 and 2022. Whether implied vol is unbiased is a different question
+in a calm decade than across four volatility regimes, and the honest answer to
+"did you test this properly" is currently no.
+
+**A term structure to condition on.** The prior run conditioned on six crude
+things — vol index rose, fell, rose >10%, dearer half, cheaper half. With
+1D/9D/3M/6M it can condition on *inversion*, which is the state the market is
+actually in when a regime turns, and on VVIX, which measures how violently the
+market expects to be surprised. Neither was available before.
+
+**VIX1D from 2022-05 rather than 2023-04.** 1,160 sessions instead of 922.
+
+### What it does not buy
+
+**VIX1D cannot go back further.** 2022-05-13 is where the index begins, not
+where free coverage ends. No amount of money changes this. Any one-day-tenor
+test is permanently capped at about 4.6 years and roughly 1,160 sessions —
+which includes no major crash, because VIX1D did not exist during one. A
+one-day vol edge, if it exists, may simply be unmeasurable on history alone, and
+the only way around it is to stop measuring and start paper trading it.
+
+## Paid: real bid and ask on historical options
+
+Nothing free was found that serves a historical option chain. yfinance serves
+the current chain only. This is the expensive half of the hunt.
+
+| Vendor | Price | History | Granularity | Notes |
+|---|---|---|---|---|
+| **Databento** | metered; **$125 credit on new accounts** | OPRA from 2013-04 | 1-minute and tick | Verified rates via Volatlas, Aug 2026: 1yr SPXW quotes ≈ $272, SPX quotes ≈ $145, SPX bars ≈ $64 |
+| **ThetaData** Value | $40/mo | 6 years | 1-minute | Vendor page |
+| **ThetaData** Standard | $80/mo | 10 years | tick + every OPRA NBBO quote + chain snapshots | "Best for research" |
+| **ThetaData** Pro | $160/mo | 14 years | tick | Vendor page |
+| **Massive** (ex-Polygon) | free Basic: 5 calls/min, 2 years, EOD | 2 years | end-of-day | Options priced separately; their pricing page renders client-side so this is unconfirmed |
+| **Alpha Vantage** | premium only | "15+ years", back to 2008-01-01 | daily, with IV and Greeks | `function=HISTORICAL_OPTIONS`. Vendor page does not say whether bid/ask are in the row |
+| **Tradier** | brokerage account required | — | chain + Greeks | Their docs say "historical data"; scope unverified |
+| **Cboe DataShop** | per-request | — | authoritative | The primary source; priced on request |
+
+Two caveats on all of these. ThetaData's plans are personal use with no
+redistribution, which is fine here. And a third party, Volatlas, describes a
+ThetaData free tier giving end-of-day option history from June 2023 — that tier
+does **not** appear on ThetaData's own pricing page, so treat it as unconfirmed,
+though if true it would be the cheapest place to start.
+
+### The budget problem, stated plainly
+
+The account is sized at about $200. ThetaData Value is $40 a month — a fifth of
+the capital, every month, to find out whether an edge exists. That is a poor
+trade on its own terms.
+
+Databento is the only credible way to do this without a subscription, because
+the $125 new-account credit is enough for roughly five months of one-minute
+SPXW quotes. That is a real sample of real spreads, it costs nothing to try, and
+if it says the spreads eat the edge then the hunt ends for the price of a
+signup.
+
+## What to do with this
+
+In order of cost:
+
+1. **Free, today.** Replace the yfinance vol fetch with the Cboe CSVs. Thirty-six
+   years of VIX, a term structure, and VVIX, for no money and no signup. This
+   reopens the implied-vol question on a sample that contains a crash.
+2. **Free, today.** Build the analysis-tool half. Nothing in it is blocked on
+   data — the direction read, the vol read, the option pricing and the broker
+   mirror all already run.
+3. **$0 to try, then maybe more.** Databento's credit, to price real spreads on
+   SPXW for a few months. This is the only thing that can settle the friction
+   question, and it settles it downward as readily as upward.
+4. **Not recommended.** A $40/month subscription against a $200 account.
+
+Step 1 changes a number already in the repo. Step 2 changes what the app is for.
+Step 3 is the only one that needs money, and only if the credit runs out.
