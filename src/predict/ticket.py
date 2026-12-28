@@ -314,6 +314,23 @@ def bid(side: str, chain: dict | None, spot: float | None,
     if sigma_pct and spot:
         gain_x100 = round(ATM_DELTA * (sigma_pct / 100.0 * spot) * CONTRACT_MULT)
 
+    # THE QUOTED SPREAD IS NOT THE FILL RISK, and showing only the spread was
+    # the one number missing from this ticket. Measured off real traded prices —
+    # Massive's daily bars for O:XSP261228C00743000, 2026-12-24 — the 743 call's
+    # high was 2.28 and its low 0.84 on 1,098 contracts: a range of 90% of the
+    # 1.60 close, across five sessions 76% to 115%. The chain that produced this
+    # ticket quoted a 5% spread beside it. So "limit at the mid, never above the
+    # ask" is an instruction whose OUTCOME varies by most of the premium, and the
+    # trader was being shown the smaller number.
+    #
+    # A 1-sigma day is the honest scale for that, and the app already computes
+    # one: gain_x100 is the option's own move at ATM delta. As a share of what
+    # the contract costs it says whether the levels in step 3 are reachable or
+    # are noise — at 124% they are noise, and no exit rule survives that.
+    swing_pct = None
+    if gain_x100 and limit_x100:
+        swing_pct = round(gain_x100 / float(limit_x100) * 100.0)
+
     out.update({
         "action": "quote",
         "side": side,
@@ -326,6 +343,7 @@ def bid(side: str, chain: dict | None, spot: float | None,
         "walk_up_x100": walk_x100,
         "never_above_x100": ask_x100,
         "spread_pct": spread_pct,
+        "swing_pct": swing_pct,
         "volume": row.get("volume"),
         "quoted_at": chain.get("fetched_at"),
         # the same instant as New York wall clock, because "18:00Z" next to a

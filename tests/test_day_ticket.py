@@ -887,3 +887,51 @@ def test_fetch_quote_dates_its_newest_daily_bar(monkeypatch):
     q = data.fetch_quote("^XSP")
     assert q["last_bar_date"] == "2026-12-26"
     assert q["recent_closes_1mo"][-1] == 743.09
+
+
+def test_the_ticket_reports_how_far_a_sigma_day_moves_the_premium():
+    """THE SPREAD IS NOT THE RISK, and the ticket was showing only the spread.
+
+    Massive's real daily bars for O:XSP261228C00743000 on 2026-12-24 put the
+    743 call's high at 2.28 and its low at 0.84 on 1,098 contracts — a range of
+    90% of the 1.60 close, and 76% to 115% across five sessions. The chain that
+    produced the ticket quoted a 5% spread beside that. So the instruction
+    "limit at the mid, never above the ask" has an outcome that varies by most
+    of the premium, and a trader shown only the spread cannot see it.
+
+    The 1-sigma move of the option is the honest scale for it, and the ticket
+    already computes one: ATM_DELTA times 1 sigma of spot, in dollars."""
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+    assert b["action"] == "quote"
+    gain = ticket.ATM_DELTA * (0.50 / 100.0 * 740.0) * 100      # 1-sigma, $/ct
+    assert b["gain_x100"] == round(gain)
+    assert b["swing_pct"] == round(gain / b["limit_x100"] * 100)
+    # the spread is still reported — it is the cost of crossing, a different
+    # question — but it is no longer the only uncertainty on the line
+    assert b["spread_pct"] == pytest.approx(7.7)
+
+
+def test_a_premium_the_sigma_move_exceeds_is_flagged_in_the_numbers():
+    """At the levels actually quoted on 2026-12-28 the 1-sigma move of the
+    contract was larger than the contract costs, which means the take-profit and
+    cut levels in step 3 sit inside the noise. The number has to say so rather
+    than the ticket quietly presenting both as achievable."""
+    tight = {"symbol": "^XSP", "expiry": "2026-12-28", "source": "yahoo-chain",
+             "fetched_at": "2026-12-28T14:30:00+00:00", "rows": [
+                 {"strike": 743.0, "side": "call", "bid": 0.60, "ask": 0.61,
+                  "volume": 2262}]}
+    b = ticket.bid("CALL", tight, 743.09, CFG, 0.688)
+    assert b["action"] == "quote"
+    assert b["limit_x100"] == 60                       # the mid, in cents
+    assert b["swing_pct"] > 100                        # 1 sigma > the premium
+    # and the same contract's quoted spread is tiny beside that
+    assert b["spread_pct"] < 2.0
+
+
+def test_no_sigma_means_no_swing_figure_rather_than_a_zero():
+    """Without a vol there is no 1-sigma move, and printing "0% of the premium"
+    would read as a statement that the contract cannot move."""
+    b = ticket.bid("CALL", CHAIN, 740.0, CFG, None)
+    assert b["action"] == "quote"
+    assert b["gain_x100"] is None
+    assert b["swing_pct"] is None

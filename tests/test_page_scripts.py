@@ -132,7 +132,8 @@ const cases = {
     symbol: '^XSP', tradable: true, spot: 743.21, spot_source: 'live',
     direction: { side: 'PUT', prob_up: 0.22, source: 'day model', slots: {}, reasons: [] },
     bid: { action: 'quote', expiry: '2026-12-28', strike: 743, limit_x100: 165,
-           never_above_x100: 180, spread_pct: 4.2, quoted_hhmm: '13:05' },
+           never_above_x100: 180, spread_pct: 4.2, quoted_hhmm: '13:05',
+           swing_pct: 124 },
     exit: EXIT, position: POS, reasons: [] }, side: 'PUT' },
   reversal: { payload: {
     symbol: '^XSP', tradable: true, spot: 743.21, spot_source: 'daily_close',
@@ -169,6 +170,7 @@ for (const [name, c] of Object.entries(cases)) {
       open_text: strip(store['tk-open'].innerHTML),
       what: strip(store['tk-what'].innerHTML),
       side: strip(store['tk-side'].innerHTML),
+      step2: strip(store['tk-2d'].innerHTML),
     };
   } catch (e) { out.errors.push(name + ': ' + e.message); }
 }
@@ -217,6 +219,11 @@ def test_the_ticket_renderers_run_and_say_what_they_mean(tmp_path):
     assert "live quote" in c["same_side"]["what"]
     assert "last DAILY close" in c["reversal"]["what"]
     assert "model record" in c["no_position"]["what"]
+
+    # step 2 must carry the premium's own 1-sigma swing, not only the spread:
+    # the 743 call ranged 76-115% of its close across five real sessions while
+    # quoting a 5% spread, so the spread alone understates the fill risk ~20x
+    assert "swings it ~124% of the premium" in c["same_side"]["step2"]
 
     # a bridge is live but derived, so it is marked and NOT styled as stale —
     # while a prior session's close is the worst case and must shout. 743.09 on

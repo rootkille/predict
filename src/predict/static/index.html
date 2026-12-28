@@ -1518,8 +1518,15 @@ function renderTicket(t) {
   // --- step 2: the number to bid
   if (b.action === 'quote') {
     $('tk-2v').innerHTML = usd(b.limit_x100) + ' <small>/ contract</small>';
+    // The spread is the cost of crossing. It is not the risk: the same contract
+    // ranged 76-115% of its close across five real sessions while quoting a 5%
+    // spread, so the number that decides whether the step-3 levels mean anything
+    // is how far a 1-sigma day moves the PREMIUM.
     $('tk-2d').innerHTML = 'limit at the mid — never above <b>' + usd(b.never_above_x100) +
       '</b> · ' + (b.spread_pct == null ? '' : b.spread_pct + '% spread') +
+      (b.swing_pct == null ? '' :
+        ' · <b class="' + (b.swing_pct >= 100 ? 'warn' : '') + '">a 1&sigma; day swings it ~' +
+        b.swing_pct + '% of the premium</b>') +
       ' · chain ' + esc(b.quoted_hhmm || 'just now');
     $('tk-2d').className = 'd';
   } else {

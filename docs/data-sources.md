@@ -173,6 +173,69 @@ endpoint is **silently ignored**. A query for `underlying=XSP` returned Apple
 contracts with a 200. The parameter that works is `underlying_ticker=`. A fetch
 built on the wrong name would have looked successful and backtested AAPL.
 
+#### The filters are unreliable, and fail in three different ways
+
+Re-probed 2026-12-28. Every one of these returned **HTTP 200 with plausible
+rows**:
+
+| Query | What came back |
+|---|---|
+| `underlying=XSP` | Apple contracts — parameter ignored |
+| `underlying_ticker=NOSUCH` | 0 results — so the filter *does* bind |
+| `underlying_ticker=XSP&expired=true` | `O:JGA…` contracts, not XSP |
+| `underlying_ticker=XSP&expiration_date_lte=2026-06-30` | only 2026-12-28 expirations |
+| `underlying_ticker=XSP&expiration_date_gte=2026-01-01&expiration_date_lte=2026-06-30` | only 2026-12-28 |
+
+The `expired` and `expiration_date_lte` parameters do not narrow the result set.
+A history built by paging past expirations would silently re-read the same
+front month forever, and the row count would look healthy. Only
+`underlying_ticker` + `contract_type` is dependable, and a query for past
+expirations has to be built some other way.
+
+#### What the real traded prices say about the app's own quotes
+
+The chain the ticket bids off is Yahoo's, and "is that quote real?" had been an
+assumption. It is not one any more. Massive's daily bars for the 2026-12-28
+expiry, against the chain slice the app stored on 2026-12-25:
+
+| | app's chain (12-25) | Massive traded close (12-24) |
+|---|---|---|
+| 743 call | bid 1.61 / ask 1.69, **last 1.60** | **C = 1.60**, 1,098 contracts |
+| 743 put | bid 1.80 / ask 1.85, **last 1.82** | **C = 1.82**, 704 contracts |
+
+Both `last` fields match the traded close to the cent. Put-call parity on the
+two real closes implies a spot of `743 + 1.60 − 1.82 = 742.78` against an actual
+`^XSP` close of 743.09 — 0.31 points, or 0.04%. The chain is genuine.
+
+**But the quoted spread is not the fill risk, and it was the only uncertainty
+the ticket showed.** The same 743 call's real daily high-low range, as a share
+of its close:
+
+| session | O | H | L | C | range/close | volume |
+|---|---|---|---|---|---|---|
+| 12-18 | 0.45 | 1.47 | 0.42 | 0.99 | 106% | 47 |
+| 12-21 | 1.73 | 1.73 | 0.83 | 1.18 | 76% | 40 |
+| 12-22 | 0.44 | 0.49 | 0.21 | 0.31 | 90% | 38 |
+| 12-23 | 0.17 | 0.88 | 0.16 | 0.88 | 82% | 56 |
+| 12-24 | 0.84 | 2.28 | 0.84 | 1.60 | **90%** | 1,098 |
+
+The 743 put on 12-24 ranged 115% of its close. The chain quoted these a 4–5%
+spread. So "limit at the mid, never above the ask" is an instruction whose
+outcome varies by most of the premium — roughly **twenty times** the spread the
+trader was shown.
+
+Two things follow, and both are now in the ticket. A 1-sigma day is the honest
+scale for that dispersion and the app already computes one (`gain_x100`, the
+option's move at ATM delta); it is now printed as a percentage of the premium,
+and flagged when it exceeds 100%. And at the levels actually quoted on
+2026-12-28 — a 743 call at a 0.60/0.61 mid — the 1-sigma move was **340% of
+the premium**, which means the step-3 take-profit and cut levels sit inside the
+noise and no exit rule survives that.
+
+Liquidity is fine at the money near expiry (1,098 contracts in a session) and
+absent away from it: the same contract traded 1, 3 and 8 contracts on 12-11,
+12-14 and 12-17. Volume arrives as the strike becomes the money.
+
 ### TIINGO — works, no options
 
 Daily EOD OHLCV with adjusted prices for stocks and ETFs, 200 on the first
