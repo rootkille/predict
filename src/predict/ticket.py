@@ -445,28 +445,70 @@ def exit_plan(side: str, spot: float | None, sigma_pct: float | None,
 
 # ------------------------------------------------------------------ assemble
 
-def _live_spot(symbol: str, fallback: float | None) -> tuple[float | None, str]:
+def _live_spot(symbol: str, fallback: float | None,
+               now: datetime | None = None) -> tuple[float | None, str]:
     """The price a trade would actually be struck at, right now.
 
-    Falls back to the record's spot only when the quote feed is down, and
-    says which one it used so the caller can see the difference.
+    Falls back to the record's spot only when every feed is down, and says which
+    one it used so the caller can see the difference.
 
-    "live" is NOT one thing. data.fetch_quote repairs a frozen index feed by
-    substituting the latest DAILY close (price_source == "daily") — Yahoo does
-    not stream indices intraday, so for ^XSP the "live" print is frequently
-    yesterday's close. A ticket that strikes a contract and sets a bid off
-    that number without saying so is pricing a day trade at a stale price, and
-    the trader has no way to see it. The source is therefore reported, not
-    flattened to "live"."""
+    "live" is NOT one thing, and three separate ways of getting this wrong have
+    now been seen in production on ^XSP:
+
+    1. The native feed lags. Yahoo does not stream indices intraday; on
+       2026-12-28 at 09:46 the last ^XSP bar was 09:31 — 15.7 minutes old — and
+       quality.check_feed() says so. The ticket was printing that stale number
+       labelled "live" while the session panel two cards down showed the bridged
+       price, because the bridge lives in quality.py and this function never
+       called it. The bridge is preferred whenever the native feed is lagging.
+
+    2. The daily bar has not published yet. At 09:45 the newest DAILY close was
+       2026-12-24's 743.09 — a prior session — and the frozen-feed repair in
+       data.fetch_quote only fires when fast_info equals the SECOND-newest
+       close, so it did not fire and 743.09 was returned labelled "live". A
+       prior session's close is now detected by date and reported as
+       "prior_close", never as "live".
+
+    3. A model number is passed off as a market number. That is "record".
+
+    A ticket that strikes a contract and sets a bid off any of these without
+    naming it is pricing a day trade at a price the trader cannot see."""
+    now = now or datetime.now(ET)
+
+    # 1. the native feed, and whether it is actually fresh
+    last = src = None
+    bar_date = None
     try:
         from . import data as data_mod
         q = data_mod.fetch_quote(symbol) or {}
         last = q.get("last_price")
+        bar_date = q.get("last_bar_date")
         if last:
-            src = q.get("price_source")
-            return float(last), "daily_close" if src == "daily" else "live"
+            src = "daily_close" if q.get("price_source") == "daily" else "live"
+            # A price equal to a daily close from an EARLIER session is not a
+            # quote for today, however fresh the fetch was. Yahoo publishes the
+            # session's daily bar some minutes into the session, so early in the
+            # day last_bar_date is yesterday and last_price is yesterday's close.
+            if src == "live" and bar_date and bar_date != now.date().isoformat() \
+                    and config.is_trading_day(now.date()):
+                src = "prior_close"
     except Exception:
         pass
+
+    # 2. the bridge, when the native feed cannot be trusted to be current
+    try:
+        from . import quality as quality_mod
+        feed = quality_mod.check_feed(symbol) or {}
+        lagging = bool(feed.get("lagging")) or bool(feed.get("no_intraday"))
+        if lagging or src in (None, "daily_close", "prior_close"):
+            bridged, note = quality_mod.bridged_price(symbol, now)
+            if bridged:
+                return float(bridged), "bridged"
+    except Exception:
+        pass
+
+    if last:
+        return float(last), src
     if fallback:
         return float(fallback), "record"
     return None, "none"
@@ -557,9 +599,10 @@ def build(symbol: str, now: datetime | None = None,
     t["spot"] = spot
     t["spot_source"] = spot_src
     t["record_spot"] = rec_spot
-    # both "live" and "daily_close" are a price fetched now; only "record" is
-    # the model's own number, and comparing that against itself is meaningless
-    if rec_spot and spot and spot_src in ("live", "daily_close"):
+    # "live", "daily_close", "bridged" and "prior_close" are all prices fetched
+    # now, however stale; only "record" is the model's own number, and comparing
+    # that against itself is meaningless
+    if rec_spot and spot and spot_src != "record":
         drift = round((spot - rec_spot) / rec_spot * 100.0, 2)
         t["spot_drift_pct"] = drift
         if abs(drift) >= 0.5:

@@ -146,6 +146,18 @@ const cases = {
     bid: { action: 'no-quote', reasons: ['no direction or no spot'] },
     exit: { action: 'no-plan', reasons: ['nothing to plan'] },
     reasons: ['Friday 25 Dec is not a trading day'] }, side: null },
+  bridged: { payload: {
+    symbol: '^XSP', tradable: true, spot: 738.56, spot_source: 'bridged',
+    direction: { side: 'PUT', prob_up: 0.22, source: 'day model', slots: {}, reasons: [] },
+    bid: { action: 'quote', expiry: '2026-12-28', strike: 739, limit_x100: 165,
+           never_above_x100: 180, spread_pct: 4.2, quoted_hhmm: '13:05' },
+    exit: EXIT, position: POS, reasons: [] }, side: 'PUT' },
+  prior_close: { payload: {
+    symbol: '^XSP', tradable: true, spot: 743.09, spot_source: 'prior_close',
+    direction: { side: 'PUT', prob_up: 0.22, source: 'day model', slots: {}, reasons: [] },
+    bid: { action: 'quote', expiry: '2026-12-28', strike: 743, limit_x100: 165,
+           never_above_x100: 180, spread_pct: 4.2, quoted_hhmm: '13:05' },
+    exit: EXIT, position: POS, reasons: [] }, side: 'PUT' },
 };
 
 const out = { cases: {}, errors: [] };
@@ -205,6 +217,14 @@ def test_the_ticket_renderers_run_and_say_what_they_mean(tmp_path):
     assert "live quote" in c["same_side"]["what"]
     assert "last DAILY close" in c["reversal"]["what"]
     assert "model record" in c["no_position"]["what"]
+
+    # a bridge is live but derived, so it is marked and NOT styled as stale —
+    # while a prior session's close is the worst case and must shout. 743.09 on
+    # 2026-12-28 was Thursday's close printed as "live quote" three and a half
+    # points from the market.
+    assert "bridged" in c["bridged"]["what"]
+    assert "PRIOR SESSION" in c["prior_close"]["what"]
+    assert "live quote" not in c["prior_close"]["what"]
 
     assert out["track_with"]["display"] == "flex"
     assert "holding PUT" in out["track_with"]["text"]

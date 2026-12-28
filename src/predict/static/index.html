@@ -1486,12 +1486,17 @@ function renderTicket(t) {
     // both derived from it. Say which one it is, next to the number.
     const srcNote = {
       live: 'live quote',
+      bridged: '≈ bridged via a liquid proxy — native feed is lagging',
       daily_close: '⚠ last DAILY close — no live index feed',
+      prior_close: '⚠ PRIOR SESSION\'s close — no quote for today yet',
       record: '⚠ from the model record, not a live quote',
       none: 'unknown'
     }[t.spot_source] || t.spot_source || '';
+    // Only a price fetched from the market in this session counts as fresh.
+    // A bridge is live-but-derived, so it is marked rather than warned about.
+    const fresh = t.spot_source === 'live' || t.spot_source === 'bridged';
     what.push('<span class="strike">spot ' + fmt(t.spot) +
-      (srcNote ? ' <span class="srcnote' + (t.spot_source === 'live' ? '' : ' stale') +
+      (srcNote ? ' <span class="srcnote' + (fresh ? '' : ' stale') +
         '" title="where this price came from">' + srcNote + '</span>' : '') + '</span>');
   }
   $('tk-what').innerHTML = what.join(' · ');

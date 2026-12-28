@@ -52,6 +52,18 @@ def fetch_quote(symbol: str) -> dict:
         h = t.history(period="1mo", interval="1d")
         closes = [round(float(c), 2) for c in h["Close"].tolist()]
         out["recent_closes_1mo"] = closes
+        # The DATE of the newest bar, not only its value. An undated close cannot
+        # be told from today's: at 09:45 ET on 2026-12-28 the newest bar was
+        # 2026-12-24's 743.09, because Yahoo had not published today's yet, and
+        # the repair below could not see that it was a prior session. A caller
+        # that has to decide whether this price is from today needs the date.
+        #
+        # The raw stamp, NOT converted to New York: yfinance stamps a daily bar
+        # at midnight in the exchange's zone, so .date() is the session date
+        # whether that zone is America/New_York or UTC. Converting would move a
+        # UTC-midnight stamp back a day and report every bar as a prior session.
+        if len(h):
+            out["last_bar_date"] = h.index[-1].date().isoformat()
         # Frozen-feed repair: for symbols Yahoo doesn't stream intraday
         # (indices), fast_info.last_price freezes at the PRIOR session's close.
         # When it matches an older daily close while a newer one exists — or is

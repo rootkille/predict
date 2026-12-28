@@ -586,12 +586,23 @@ def test_the_public_accessor_and_the_flip_guard_see_the_same_position(
 # --------------------------------------------------- where the spot came from
 
 
+def _stub_quality(monkeypatch, *, lagging=True, no_intraday=False, bridge=(None, None)):
+    """_live_spot consults TWO feeds — the native quote and the quality layer's
+    bridge. A test that pins one and not the other reaches the network, and then
+    passes or fails on whether SPY happened to be trading. Pin both."""
+    from predict import quality
+    monkeypatch.setattr(quality, "check_feed",
+                        lambda s: {"lagging": lagging, "no_intraday": no_intraday})
+    monkeypatch.setattr(quality, "bridged_price", lambda s, now=None: bridge)
+
+
 def test_a_repaired_index_feed_is_reported_as_a_daily_close(monkeypatch):
     """Yahoo does not stream indices intraday. data.fetch_quote repairs the
     frozen fast_info with the latest DAILY bar and marks it price_source
     "daily" — and _live_spot used to flatten that to "live", so a day ticket
     struck off yesterday's close claimed a live quote."""
     from predict import data
+    _stub_quality(monkeypatch, lagging=False)
     monkeypatch.setattr(data, "fetch_quote",
                         lambda s: {"last_price": 738.11,
                                    "price_source": "daily"})
@@ -600,8 +611,79 @@ def test_a_repaired_index_feed_is_reported_as_a_daily_close(monkeypatch):
 
 def test_a_real_live_quote_still_reads_as_live(monkeypatch):
     from predict import data
+    _stub_quality(monkeypatch, lagging=False)
     monkeypatch.setattr(data, "fetch_quote", lambda s: {"last_price": 738.11})
     assert ticket._live_spot("^XSP", 740.0) == (738.11, "live")
+
+
+def test_a_lagging_feed_is_replaced_by_the_bridge_and_says_so(monkeypatch):
+    """THE BUG THE TRADER FOUND. On 2026-12-28 at 09:46 the ^XSP 1-min feed was
+    15.8 minutes old, quality.check_feed said so, and quality.bridged_price had
+    a guarded estimate off SPY — but _live_spot called neither, so the headline
+    printed a 16-minute-old price labelled "live quote" while the session panel
+    two cards down printed the bridge. Two numbers for one symbol on one screen,
+    and the wrong one was the bigger one."""
+    from predict import data
+    _stub_quality(monkeypatch, lagging=True, bridge=(738.56, "bridged via SPY"))
+    monkeypatch.setattr(data, "fetch_quote", lambda s: {"last_price": 740.28})
+    assert ticket._live_spot("^XSP", 740.0) == (738.56, "bridged")
+
+
+def test_a_bridge_that_is_unavailable_leaves_the_native_price(monkeypatch):
+    """The bridge is a fallback. When the proxy feed is dead too — bridged_price
+    returns None by design — the native print is still the best number there is,
+    and it must keep its own label rather than inherit "bridged"."""
+    from predict import data
+    _stub_quality(monkeypatch, lagging=True, bridge=(None, None))
+    monkeypatch.setattr(data, "fetch_quote", lambda s: {"last_price": 740.28})
+    assert ticket._live_spot("^XSP", 740.0) == (740.28, "live")
+
+
+def test_a_prior_session_close_is_never_called_live(monkeypatch):
+    """Yahoo publishes a session's DAILY bar some minutes into the session. At
+    09:45 on 2026-12-28 the newest bar was still 2026-12-24's 743.09, the frozen
+    -feed repair did not fire because fast_info matched the NEWEST close rather
+    than the second-newest, and 743.09 reached the headline labelled "live
+    quote" — three and a half points from the market, on the day the trade would
+    have been taken. The DATE of the bar is what tells the two apart."""
+    from predict import config, data
+    monkeypatch.setattr(config, "is_trading_day", lambda d: True)
+    _stub_quality(monkeypatch, lagging=False)
+    monkeypatch.setattr(data, "fetch_quote",
+                        lambda s: {"last_price": 743.09,
+                                   "last_bar_date": "2026-12-24"})
+    got = ticket._live_spot("^XSP", 740.0,
+                            datetime(2026, 12, 28, 9, 45, tzinfo=ET))
+    assert got == (743.09, "prior_close")
+
+
+def test_a_prior_close_on_a_day_the_market_is_shut_is_simply_the_close(monkeypatch):
+    """The same numbers on a Sunday are not a bug: the last official close IS
+    the right price when nothing trades. Labelling it stale every weekend would
+    train the trader to ignore the warning."""
+    from predict import config, data
+    monkeypatch.setattr(config, "is_trading_day", lambda d: False)
+    _stub_quality(monkeypatch, lagging=False)
+    monkeypatch.setattr(data, "fetch_quote",
+                        lambda s: {"last_price": 743.09,
+                                   "last_bar_date": "2026-12-24"})
+    got = ticket._live_spot("^XSP", 740.0,
+                            datetime(2026, 12, 27, 9, 45, tzinfo=ET))
+    assert got == (743.09, "live")
+
+
+def test_a_bar_from_today_is_not_a_prior_close(monkeypatch):
+    """The date test must stay out of the way once today's bar exists — that is
+    the normal case for most of the session."""
+    from predict import config, data
+    monkeypatch.setattr(config, "is_trading_day", lambda d: True)
+    _stub_quality(monkeypatch, lagging=False)
+    monkeypatch.setattr(data, "fetch_quote",
+                        lambda s: {"last_price": 739.68,
+                                   "last_bar_date": "2026-12-28"})
+    got = ticket._live_spot("^XSP", 740.0,
+                            datetime(2026, 12, 28, 15, 5, tzinfo=ET))
+    assert got == (739.68, "live")
 
 
 def test_a_daily_close_still_triggers_the_stale_thesis_check(monkeypatch,
@@ -763,3 +845,45 @@ def test_account_size_setting_readable(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "SETTINGS_FILE", p)
     settings.save({"predict": {"account_size": 500.0}})
     assert settings.load()["predict"]["account_size"] == 500.0
+
+
+# ------------------------------------------------ the date the daily bar carries
+
+
+def test_fetch_quote_dates_its_newest_daily_bar(monkeypatch):
+    """The prior_close check in _live_spot compares last_bar_date against today.
+    If fetch_quote never sets it the check silently never fires and Thursday's
+    close goes back to being printed as a live quote — every test above stubs
+    fetch_quote, so none of them would notice."""
+    import pandas as pd
+
+    from predict import data
+
+    # stamped at midnight in the exchange zone, which is how yfinance serves a
+    # daily bar — the raw .date() is the session date and must survive untouched
+    idx = pd.date_range("2026-12-21", periods=6, freq="D",
+                        tz="America/New_York")
+    hist = pd.DataFrame({"Close": [730.0, 731.0, 734.92, 731.81, 737.84, 743.09]},
+                        index=idx)
+
+    class _FI:
+        last_price = 743.09
+        previous_close = 743.09
+        open = None
+        day_high = None
+        day_low = None
+        year_high = 784.45
+        year_low = 631.69
+        market_state = None
+        currency = "USD"
+
+    class _T:
+        fast_info = _FI()
+
+        def history(self, period=None, interval=None):
+            return hist
+
+    monkeypatch.setattr(data.yf, "Ticker", lambda s: _T())
+    q = data.fetch_quote("^XSP")
+    assert q["last_bar_date"] == "2026-12-26"
+    assert q["recent_closes_1mo"][-1] == 743.09
