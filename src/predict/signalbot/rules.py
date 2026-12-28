@@ -63,10 +63,29 @@ def confirmed(closes, side: str, level, n: int) -> bool:
 # ------------------------------------------------------------------- skipping
 
 def quote_age_sec(quote: dict, now) -> float | None:
-    """Seconds since the quote was taken. None when the quote carries no time,
-    which is treated as stale by the caller rather than as fresh."""
+    """Seconds since the quote was taken. None when the age cannot be known,
+    which every caller treats as STALE rather than as fresh.
+
+    The timestamp arrives as a datetime from an in-process provider and as an
+    ISO string from anything that has been through JSON, so both are accepted —
+    a TypeError here would land inside the entry path and read as "no decision"
+    rather than as the crash it is.
+
+    A NAIVE stamp is also unknown: subtracting it from an aware `now` raises, and
+    guessing its zone could turn a five-hour-old price into a fresh one. The real
+    provider stamps aware UTC; a naive value means something upstream lost the
+    zone, and the safe reading is that the age is not known.
+    """
     ts = (quote or {}).get("ts")
     if ts is None:
+        return None
+    if isinstance(ts, str):
+        from datetime import datetime
+        try:
+            ts = datetime.fromisoformat(ts)
+        except ValueError:
+            return None
+    if ts.tzinfo is None or getattr(now, "tzinfo", None) is None:
         return None
     return (now - ts).total_seconds()
 
@@ -142,31 +161,47 @@ def entry_gate(cfg, *, price, quote, level, side, trades_today, now) -> Decision
     return Decision(True, "clear", side=side)
 
 
+def confirm_side(cfg, *, bars, levels, now) -> tuple[str | None, str]:
+    """Which side the CANDLES confirm, and why not if none.
+
+    Split out from evaluate because the two halves of spec §5 read different
+    quotes. The confirmation is about INDEX closes past the level; the spread
+    and cost caps are about the OPTION premium. Running evaluate on the index
+    quote applies the option's caps to a quote that has no bid or ask at all,
+    and every entry is refused "no two-sided quote" — which is what happened
+    the first time this was wired up, and it looks exactly like a market that
+    never triggered.
+    """
+    if not in_entry_window(now, cfg):
+        return None, "outside the entry window"
+    if not levels.get("ready"):
+        return None, levels.get("why") or "levels not ready"
+    closes = [b[4] for b in (bars or []) if b[4] is not None]
+    if not closes:
+        return None, "no candles yet"
+    for side, level in (("PUT", levels.get("put")), ("CALL", levels.get("call"))):
+        if confirmed(closes, side, level, cfg.confirm_candles):
+            return side, "clear"
+    return None, "no side confirmed"
+
+
 def evaluate(cfg, *, bars, quote, levels, trades_today, now) -> Decision:
-    """One evaluation at a 5-min candle close.
+    """Confirm, then gate — for the case where the quote passed in IS the thing
+    being bought. A caller trading the index itself uses this; a caller buying an
+    option must use confirm_side and gate the option quote instead.
 
     `bars` are completed 5-min candles, newest last, each
     (timestamp, open, high, low, close). `levels` is levels.resolve()'s dict.
     """
-    if not in_entry_window(now, cfg):
-        return Decision(False, "outside the entry window", skip=True)
-    if not levels.get("ready"):
-        return Decision(False, levels.get("why") or "levels not ready", skip=True)
-
     price = (quote or {}).get("last")
-    closes = [b[4] for b in (bars or []) if b[4] is not None]
-    if not closes:
-        return Decision(False, "no candles yet", skip=True)
-
-    for side, level in (("PUT", levels.get("put")), ("CALL", levels.get("call"))):
-        if not confirmed(closes, side, level, cfg.confirm_candles):
-            continue
-        gate = entry_gate(cfg, price=price, quote=quote, level=level,
-                          side=side, trades_today=trades_today, now=now)
-        # A side that confirms but is gated is still reported: the skip reason
-        # is the interesting fact, and spec §5 wants the skip logged.
-        return gate
-    return Decision(False, "no side confirmed", skip=True)
+    side, why = confirm_side(cfg, bars=bars, levels=levels, now=now)
+    if side is None:
+        return Decision(False, why, skip=True)
+    # A side that confirms but is gated is still reported: the skip reason is
+    # the interesting fact, and spec §5 wants the skip logged.
+    return entry_gate(cfg, price=price, quote=quote, level=levels.get(
+        "put" if side == "PUT" else "call"), side=side,
+        trades_today=trades_today, now=now)
 
 
 # ----------------------------------------------------------------------- exit

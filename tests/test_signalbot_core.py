@@ -335,6 +335,26 @@ def test_a_quote_more_than_a_minute_old_does_not_enter():
                           trades_today=0, now=now).ok is True
 
 
+def test_an_iso_string_timestamp_is_aged_like_a_datetime():
+    """The timestamp arrives as a datetime in-process and as an ISO string
+    through JSON. A TypeError here would land inside the entry path and read as
+    "no decision" rather than as the crash it is."""
+    now = at("10:05")
+    q = {"ts": (now - timedelta(seconds=90)).isoformat()}
+    assert rules.quote_age_sec(q, now) == 90.0
+    fresh = {"ts": now.isoformat()}
+    assert rules.quote_age_sec(fresh, now) == 0.0
+
+
+def test_an_unparseable_or_naive_timestamp_is_stale_not_fatal():
+    """A naive stamp has an unknown offset against an aware `now`: guessing its
+    zone could turn a five-hour-old price into a fresh one."""
+    now = at("10:05")
+    assert rules.quote_age_sec({"ts": "not a time"}, now) is None
+    naive = (now - timedelta(seconds=90)).replace(tzinfo=None)
+    assert rules.quote_age_sec({"ts": naive}, now) is None
+
+
 def test_a_quote_with_no_timestamp_is_stale_not_fresh():
     """The fail-safe direction: an unknown age must not be read as a fresh one."""
     c = cfg()
