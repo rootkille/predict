@@ -9,6 +9,18 @@ from . import config
 MODEL_CACHE: str | None = None
 
 
+class IncompleteResponse(RuntimeError):
+    """The model answered, but there was no answer in it.
+
+    Raised in place of letting a bare KeyError escape. A reasoning model that
+    runs out of budget mid-thought returns a message carrying
+    `reasoning_content` and no `content` key at all, so the obvious
+    `resp["choices"][0]["message"]["content"]` turns a diagnosable model
+    problem into `KeyError: 'content'` — which names neither the model, nor the
+    budget, nor what to do about it.
+    """
+
+
 def detect_model() -> str:
     global MODEL_CACHE
     if MODEL_CACHE:
@@ -85,4 +97,35 @@ def chat(system: str, user: str, temperature: float = 0.3, max_tokens: int = 819
     )
     with urllib.request.urlopen(req, timeout=config.OMLX_TIMEOUT) as r:
         resp = json.loads(r.read())
-    return resp["choices"][0]["message"]["content"]
+    return _answer(resp, model, max_tokens)
+
+
+def _answer(resp: dict, model: str, max_tokens: int) -> str:
+    """Pull the text out of a chat completion, or say why there is none.
+
+    Note what this deliberately does NOT do: raise max_tokens. The budget is
+    not spare headroom on this server. Measured on the model this app runs,
+    generation is ~16 tokens/sec, so 8192 tokens is already ~510 seconds of
+    generation against a 600s OMLX_TIMEOUT — a bigger budget converts a fast
+    failure into a slow one. The fix for an exhausted budget is a different
+    model, which is what OMLX_MODEL is for.
+    """
+    choices = resp.get("choices") or []
+    if not choices:
+        raise IncompleteResponse(
+            f"{model} returned no choices (keys: {sorted(resp) or 'none'})")
+    choice = choices[0]
+    msg = choice.get("message") or {}
+    content = msg.get("content")
+    if content:
+        return content
+    finish = choice.get("finish_reason")
+    thinking = len(msg.get("reasoning_content") or "")
+    if finish == "length":
+        raise IncompleteResponse(
+            f"{model} spent all {max_tokens} tokens thinking ({thinking} chars "
+            f"of reasoning) and never wrote an answer — pin a non-reasoning "
+            f"model with OMLX_MODEL rather than raising the budget")
+    raise IncompleteResponse(
+        f"{model} returned no content (finish_reason={finish!r}, "
+        f"{thinking} chars of reasoning)")
