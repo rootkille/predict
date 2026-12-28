@@ -358,10 +358,23 @@ def score_all() -> list[dict]:
                rec.get("created_at"))
         sym_tgt = (key[0], key[1])
 
-        # reset integrity: a manual calibration reset means a clean evidence
-        # base. Without this skip, the next pass re-grades the archived
-        # records and the controller silently re-learns the parameters the
-        # reset was meant to discard (happened 2026-12-23 17:47).
+        # A calibration reset clears the CONTROLLER's learned parameters, so
+        # the next pass must not let it silently re-learn what was discarded
+        # (happened 2026-12-23 17:47). It must NOT clear the GRADES.
+        #
+        # This used to `continue` past the whole record, which threw the grade
+        # away too — and a prediction that happened, whose outcome is knowable,
+        # is evidence about calibration no matter when the reset button was
+        # pressed. Deleting it destroys the very sample needed to refit the
+        # thresholds the reset was meant to re-derive. On 2026-12-28 that had
+        # left the scorecard holding eleven coin-flip-band calls and none of
+        # the fourteen predictions that ever crossed a verdict threshold.
+        #
+        # So pre-reset records are graded, diagnosed and kept; they are simply
+        # not fed to the controller. Same shape as the approximate-grade rule
+        # further down, which already separates "worth recording" from "worth
+        # learning from".
+        pre_reset = False
         try:
             from . import adaptive as _adaptive
             _ep = _adaptive.reset_epoch(key[0])
@@ -370,8 +383,7 @@ def score_all() -> list[dict]:
                 _c = datetime.fromisoformat(rec.get("created_at") or "")
                 if _c.tzinfo is None and _e.tzinfo is not None:
                     _c = _c.replace(tzinfo=_e.tzinfo)
-                if _c < _e:
-                    continue
+                pre_reset = bool(_c < _e)
         except Exception:
             pass
 
@@ -382,11 +394,19 @@ def score_all() -> list[dict]:
             entry["_prob_up"] = (rec.get("prediction") or {}).get("prob_up")
             entry["_pred_sigma_pct"] = ((rec.get("snapshot_at_analysis") or {}).get("sigma_pct")
                                         or (rec.get("features") or {}).get("horizon_sigma_pct"))
-            try:
-                entry["self_healing"] = adaptive.update(entry) or {"backfilled": True}
+            if pre_reset:
+                entry["self_healing"] = {
+                    "skipped": "predates the calibration reset — graded, not fed"}
+                # still a backfill: an existing entry was edited, and without
+                # this flag nothing triggers the persist at all, so the mark
+                # never reaches the file and the next pass tries again
                 backfilled = True
-            except Exception:
-                entry["self_healing"] = {}
+            else:
+                try:
+                    entry["self_healing"] = adaptive.update(entry) or {"backfilled": True}
+                    backfilled = True
+                except Exception:
+                    entry["self_healing"] = {}
             entry.pop("_prob_up", None)
             entry.pop("_pred_sigma_pct", None)
 
@@ -416,6 +436,12 @@ def score_all() -> list[dict]:
             approximate = "approximate" in (s.get("actual_method") or "")
             if approximate:
                 s["self_healing"] = {"skipped": "approximate actual — not fed to controller"}
+            elif pre_reset:
+                # graded and kept, but the controller starts from the reset,
+                # not from a record it was told to forget
+                s["self_healing"] = {
+                    "skipped": "predates the calibration reset — graded, not fed"}
+                s["pre_reset"] = True
             else:
                 try:
                     s["self_healing"] = adaptive.update(s)
@@ -465,6 +491,22 @@ def _persist_scorecard(mine: list) -> None:
                 continue
             k = (e.get("symbol"), e.get("target_et"), e.get("created_at"))
             if k in seen:
+                # A grade already on disk is never overwritten — that is the
+                # race fix above, and it stays. But the self-healing BACKFILL
+                # edits an existing entry in place, and skipping the key meant
+                # that edit was persisted as nothing at all: score_all set
+                # entry["self_healing"], flagged backfilled, and the merge then
+                # dropped the entry because its key was already present. The
+                # backfill has therefore never reached the file. Fill in only a
+                # MISSING field on the entry the merge re-read, which cannot
+                # erase a grade another pass landed.
+                if not e.get("self_healing"):
+                    continue
+                for c in cur:
+                    if (isinstance(c, dict) and "self_healing" not in c
+                            and (c.get("symbol"), c.get("target_et"),
+                                 c.get("created_at")) == k):
+                        c["self_healing"] = e["self_healing"]
                 continue
             seen.add(k)
             cur.append(e)

@@ -219,7 +219,20 @@ def test_reset_epoch_none_before_reset(state_file):
     assert adaptive.reset_epoch("^XSP") is None
 
 
-def test_score_all_skips_pre_reset_records(state_file, tmp_path, monkeypatch):
+def test_score_all_grades_pre_reset_records_but_the_controller_does_not(state_file,
+                                                                        tmp_path,
+                                                                        monkeypatch):
+    """A calibration reset discards the controller's LEARNED PARAMETERS. It does
+    not discard evidence.
+
+    This test used to assert the opposite — that a pre-reset prediction never
+    re-enters the scorecard at all. That read the reset as a right to delete
+    grades, and the cost showed up on 2026-12-28: the scorecard was left holding
+    eleven coin-flip-band calls and none of the fourteen predictions that ever
+    crossed a verdict threshold, which is exactly the sample a refit needs. The
+    reset now separates "worth recording" from "worth learning from", the same
+    shape the approximate-grade rule already used.
+    """
     from datetime import datetime, timedelta
     from zoneinfo import ZoneInfo
     from predict import config, diagnose, scoring, tuning
@@ -254,9 +267,32 @@ def test_score_all_skips_pre_reset_records(state_file, tmp_path, monkeypatch):
         "actual": 734.0, "spot_at_analysis": 733.0,
         "actual_method": "direct feed", "residual_pct": 0.1, "in_85": True})
     monkeypatch.setattr(diagnose, "diagnose", lambda s, r: [])
-    monkeypatch.setattr(adaptive, "update", lambda s: {})
-    monkeypatch.setattr(tuning, "update_from_score", lambda s: None)
+    # a distinctive return, so "was this fed?" is visible in self_healing
+    monkeypatch.setattr(adaptive, "update", lambda s: {"learned": True})
+    fed = []
+    monkeypatch.setattr(tuning, "update_from_score", lambda s: fed.append(s) or None)
 
     results = scoring.score_all()
-    created = [r.get("created_at") for r in results]
-    assert created == [new_c]  # the pre-reset record never re-enters
+    by_created = {r.get("created_at"): r for r in results}
+
+    # BOTH are graded: a prediction whose outcome is knowable is evidence about
+    # calibration no matter when the reset button was pressed
+    assert sorted(by_created) == sorted([old_c, new_c])
+
+    old, new = by_created[old_c], by_created[new_c]
+
+    # the pre-reset one is marked, and marked as NOT fed
+    assert old.get("pre_reset") is True
+    assert "reset" in old["self_healing"]["skipped"]
+
+    # the post-reset one is unmarked and was fed
+    assert not new.get("pre_reset")
+    assert new["self_healing"] == {"learned": True}
+
+    # neither the controller nor the α tuner saw the pre-reset record
+    assert len(fed) == 1 and fed[0].get("created_at") == new_c
+
+    # and the grades are on disk, not just in the return value
+    stored = json.loads((data / "scorecard.json").read_text())
+    stored_created = sorted(e.get("created_at") for e in stored)
+    assert stored_created == sorted([old_c, new_c])
