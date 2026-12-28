@@ -657,6 +657,16 @@ def calibration_stats(min_samples: int = 3) -> dict:
     briers = [e["brier"] for e in entries if "brier" in e]
     brier = round(sum(briers) / len(briers), 3) if briers else None
 
+    # How many DISTINCT market days the sample spans. n alone cannot show this,
+    # and the prompt is written from n: on 2026-12-28 the scorecard held 29
+    # grades whose direction accuracy read 0.61, but 16 of those grades were
+    # targets on ONE trending day (2026-12-23, +0.83%) where every call said up
+    # and was right. A forecaster told "direction accuracy: 0.61" with no idea
+    # the sample is three days wide has no way to know it is one good Tuesday.
+    # The spread travels with the rate so the prompt can say how thin it is.
+    days = sorted({(e.get("target_et") or "")[:10] for e in entries
+                   if (e.get("target_et") or "")})
+
     # Verdict accuracy — the number the CALL/PUT thresholds are fitted against.
     #
     # Only entries graded under the pair in force NOW are pooled. An entry
@@ -699,6 +709,17 @@ def calibration_stats(min_samples: int = 3) -> dict:
 
     # suggested corrections
     hints = []
+    # Thinness first, and stated as a limit on READING the numbers below rather
+    # than as a correction to the method. Every other hint assumes the rate is
+    # established; a rate measured over two trending days is not, and the
+    # "direction accuracy is coin-flip" hint below would not fire on a 0.61 that
+    # came from one good Tuesday. Ordered first so it qualifies the rest.
+    if days and len(days) < THIN_SAMPLE_DAYS:
+        hints.append(
+            f"this track record spans only {len(days)} market day(s) "
+            f"({', '.join(days)}) — read every rate below as provisional, "
+            f"not established. A day that trended one way makes every call "
+            f"that day look right.")
     if in85 is not None and n85 >= 5:
         if in85 < 0.75:
             hints.append(f"85% bands only hit {in85:.0%} — widen ranges by ~25%")
@@ -714,6 +735,7 @@ def calibration_stats(min_samples: int = 3) -> dict:
 
     return {
         "n": len(entries),
+        "days": len(days),
         "mae_pct": mae,
         "naive_mae_pct": naive_mae,
         "skill_vs_naive": skill,
@@ -728,6 +750,12 @@ def calibration_stats(min_samples: int = 3) -> dict:
         "trend": _trend(entries),
     }
 
+
+# Below this many distinct market days, the track record is reported as
+# provisional. Chosen as "a week of sessions", not tuned: the point is that a
+# rate measured over a handful of days cannot separate skill from a day that
+# happened to trend, and no number of intraday calls changes that.
+THIN_SAMPLE_DAYS = 5
 
 TREND_WINDOW = 8  # graded grades per window: recent vs the one before it
 

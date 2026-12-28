@@ -201,9 +201,18 @@ def build_briefing(symbol: str, collected: dict, feats: dict,
 
     # --- calibration feedback from the system's own track record ---
     if calib and calib.get("n", 0) >= 3:
+        # The day spread travels beside every rate. n alone cannot show how
+        # THIN the sample is: 29 grades whose direction accuracy reads 0.61 may
+        # be 29 days of evidence or 16 calls on one trending Tuesday, and the
+        # two deserve opposite confidence. calibration_stats adds a
+        # CORRECTION REQUIRED line when the spread is under THIN_SAMPLE_DAYS;
+        # this is the part that survives even if that line is ignored.
+        ndays = calib.get("days")
+        spread = f" over {ndays} market day(s)" if ndays else ""
         parts.append("\n## Your calibration track record (this system's scored history)")
-        parts.append(f"  scored predictions: {calib['n']} | MAE: {calib.get('mae_pct')}% | "
-                     f"direction accuracy: {calib.get('direction_accuracy')} | "
+        parts.append(f"  scored predictions: {calib['n']}{spread} | "
+                     f"MAE: {calib.get('mae_pct')}% | "
+                     f"direction accuracy: {calib.get('direction_accuracy')}{spread} | "
                      f"85%-band hit rate: {calib.get('band85_hit_rate')} | "
                      f"mean Brier: {calib.get('mean_brier')}")
         for hint in calib.get("correction_hints", []):
