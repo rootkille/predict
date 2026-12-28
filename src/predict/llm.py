@@ -7,6 +7,25 @@ import urllib.request
 from . import config
 
 MODEL_CACHE: str | None = None
+_UNPINNED_WARNED = False
+
+
+def _warn_unpinned(models: list[str]) -> None:
+    """Say out loud that the app is guessing at which brain it has.
+
+    An empty OMLX_MODEL means "whatever the server lists first", and that list
+    reorders — the app once re-picked a different model mid-session, ran the
+    analysis on a brain the calibration was never computed on, and the only
+    symptom was a bare KeyError deep in the response. Once per process is
+    enough to be seen in a container log.
+    """
+    global _UNPINNED_WARNED
+    if _UNPINNED_WARNED:
+        return
+    _UNPINNED_WARNED = True
+    print(f"[llm] OMLX_MODEL is not set — using {models[0]!r}, the first of "
+          f"{len(models)} models oMLX lists. Set OMLX_MODEL to pin the model "
+          f"the calibration assumes.", flush=True)
 
 
 class IncompleteResponse(RuntimeError):
@@ -37,6 +56,7 @@ def detect_model() -> str:
     models = [m["id"] for m in data.get("data", [])]
     if not models:
         raise RuntimeError("oMLX returned no models")
+    _warn_unpinned(models)
     MODEL_CACHE = models[0]
     return MODEL_CACHE
 
