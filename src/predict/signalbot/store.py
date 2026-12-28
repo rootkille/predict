@@ -77,6 +77,21 @@ CREATE TABLE IF NOT EXISTS day_state (
     updated_at TEXT NOT NULL,
     detail TEXT
 );
+-- Which of the day's messages have already gone out. The scheduler ticks on a
+-- minute and a message fires on a minute, so without this a slow tick spanning
+-- two checks — or a restart at 10:01:30 — sends PLAN twice.
+--
+-- `slot` is what makes UPDATE work: PLAN, SUMMARY and the alerts fire once a
+-- day, but UPDATE fires eight times, so keying on (date, kind) alone would send
+-- one UPDATE and then refuse the other seven for the rest of the day. The slot
+-- is the minute the message belongs to, empty for the once-a-day messages.
+CREATE TABLE IF NOT EXISTS sent_log (
+    date TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    slot TEXT NOT NULL DEFAULT '',
+    at TEXT NOT NULL,
+    PRIMARY KEY (date, kind, slot)
+);
 CREATE TABLE IF NOT EXISTS skips (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     date TEXT NOT NULL,
@@ -200,6 +215,36 @@ def log_skip(date: str, at, reason: str, side=None, price=None) -> None:
                     "VALUES(?,?,?,?,?)",
                     (date, _iso(at), reason, side, price))
         con.commit()
+    finally:
+        con.close()
+
+
+def was_sent(date: str, kind: str) -> bool:
+    """Has this message already gone out today? A PRIMARY KEY on (date, kind)
+    means the second claim of the same message loses, which is what stops a tick
+    that straddles 10:01:59 and 10:02:00 from sending PLAN twice."""
+    con = _db()
+    try:
+        return con.execute("SELECT 1 FROM sent_log WHERE date=? AND kind=?",
+                           (date, kind)).fetchone() is not None
+    finally:
+        con.close()
+
+
+def mark_sent(date: str, kind: str, now, slot: str = "") -> bool:
+    """Claim the message. Returns True for the caller that won the claim — only
+    that caller should send.
+
+    `slot` distinguishes the eight UPDATEs of a day from each other; the
+    once-a-day messages leave it empty.
+    """
+    con = _db()
+    try:
+        cur = con.execute(
+            "INSERT OR IGNORE INTO sent_log(date, kind, slot, at) VALUES(?,?,?,?)",
+            (date, kind, slot or "", _iso(now)))
+        con.commit()
+        return cur.rowcount == 1
     finally:
         con.close()
 

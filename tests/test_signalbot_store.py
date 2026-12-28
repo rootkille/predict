@@ -189,6 +189,32 @@ def test_history_returns_closed_trades_newest_first(db):
     assert [r["date"] for r in h] == ["2026-12-24", "2026-12-23", "2026-12-22"]
 
 
+# ------------------------------------------------------- the message claims
+
+
+def test_a_message_is_claimed_once_and_only_the_winner_sends(db):
+    """PLAN fires at 10:01 on a minute clock, so two ticks inside the minute
+    must produce one message. The claim is taken BEFORE the message is built, or
+    the work is done twice even when only one message goes out."""
+    assert store.mark_sent(DAY, "PLAN", at("10:01")) is True
+    assert store.mark_sent(DAY, "PLAN", at("10:01")) is False
+
+
+def test_update_is_claimable_eight_times_a_day(db):
+    """§7 wants an UPDATE every 30 minutes to 14:00. Keying the claim on
+    (date, kind) alone would send the first and refuse the other seven."""
+    slots = ["10:30", "11:00", "11:30", "12:00", "12:30", "13:00", "13:30",
+             "14:00"]
+    assert all(store.mark_sent(DAY, "UPDATE", at(s), slot=s) for s in slots)
+    # and the same slot twice is still one message
+    assert store.mark_sent(DAY, "UPDATE", at("10:30"), slot="10:30") is False
+
+
+def test_two_different_messages_do_not_block_each_other(db):
+    store.mark_sent(DAY, "PLAN", at("10:01"))
+    assert store.mark_sent(DAY, "SUMMARY", at("14:05")) is True
+
+
 # ------------------------------------------------------------- paper fills
 
 
