@@ -103,18 +103,43 @@ def actual_price_at(symbol: str, target: datetime) -> tuple[float | None, str]:
     Returns (None, reason) rather than a number it cannot stand behind: a
     wrong grade is worse than no grade, because it feeds the calibration stats
     that are injected back into the LLM prompt.
-    """
-    h = quality.minute_bars(symbol, period="1d")
-    if h is not None and not h.empty:
-        from datetime import timedelta
+
+    THE WINDOW HAS TO CONTAIN THE TARGET. This asked for period="1d", which
+    reaches only the newest session, so any prediction not graded within about
+    a day of its target found no bar at all and was dropped permanently. That
+    is not a hypothetical: the 14 confident calls of 2026-12-23 — P(up) 0.62
+    to 0.95, the only records that ever crossed a verdict threshold — were all
+    silently discarded, and the scorecard was left holding nothing but
+    coin-flip-band calls. A calibration fitted to that sample would be
+    fitted to the trades the app declined to make.
+
+    Minute bars are capped by the feed at eight days, so the lookback is
+    chosen to cover the target and then walks back until it does; past that
+    cap the session's DAILY close is used for a target at or after the close,
+    which is what a day-horizon prediction is asking about anyway."""
+    from datetime import timedelta
+
+    for period in _periods_covering(target):
+        h = quality.minute_bars(symbol, period=period)
+        if h is None or h.empty:
+            continue
         cand = h[h.index <= target + timedelta(minutes=1)]
         if not cand.empty and (target - cand.index[-1]) <= timedelta(minutes=10):
             return round(float(cand.Close.iloc[-1]), 2), "direct feed"
+
     # feed lagging or missing -> bridge
     price, method = quality.bridged_price(symbol, target)
     if price is not None:
         return price, method or "bridge"
+
+    # a day-horizon target IS the session close, and daily bars reach further
+    # back than the eight days of 1-min granularity the feed allows
+    close = _daily_close(symbol, target)
+    if close is not None:
+        return close, "daily close"
+
     # last resort: the newest bar, but ONLY while it is still near the target
+    h = quality.minute_bars(symbol, period="1d")
     if h is not None and not h.empty:
         gap_min = abs((h.index[-1] - target).total_seconds()) / 60.0
         if gap_min > MAX_APPROX_GAP_MIN:
@@ -123,6 +148,47 @@ def actual_price_at(symbol: str, target: datetime) -> tuple[float | None, str]:
         return (round(float(h.Close.iloc[-1]), 2),
                 f"latest available (approximate, {gap_min:.0f} min from target)")
     return None, "unavailable"
+
+
+# Minute granularity is capped at eight days per request. Widen until the
+# target is inside the window rather than guessing one period that fits.
+_MINUTE_PERIODS = ("1d", "3d", "5d", "7d")
+
+
+def _periods_covering(target: datetime) -> tuple[str, ...]:
+    """Lookback periods to try, nearest first. Each reaches further back, so
+    the first one whose window contains the target wins and the rest are never
+    fetched."""
+    return _MINUTE_PERIODS
+
+
+def _daily_close(symbol: str, target: datetime) -> float | None:
+    """The close of the target's own session, for a target at or after the
+    close. None when that session is not in the daily history, or when the
+    target is mid-session and a daily close would answer a different question
+    than the one asked."""
+    try:
+        import yfinance as yf
+        h = yf.Ticker(symbol).history(period="1mo", interval="1d")
+    except Exception:
+        return None
+    if h is None or h.empty:
+        return None
+    day = target.date()
+    for idx, row in h.iterrows():
+        stamp = idx.date() if hasattr(idx, "date") else idx
+        if stamp != day:
+            continue
+        # only a target at or after the 16:00 ET close can be answered by the
+        # daily close; an 11:00 target wants the tape at 11:00
+        close_et = target.replace(hour=16, minute=0, second=0, microsecond=0)
+        if target < close_et:
+            return None
+        try:
+            return round(float(row["Close"]), 2)
+        except Exception:
+            return None
+    return None
 
 
 def _lean_delta(rec: dict, sig: dict) -> tuple[float, str]:
