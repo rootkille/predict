@@ -69,8 +69,9 @@ class ConfigError(ValueError):
 @dataclass
 class Config:
     values: dict = field(default_factory=lambda: dict(DEFAULTS))
-    # Which keys came from overrides rather than the spec defaults, so a caller
-    # can tell "the trader set this" from "this is what the spec shipped".
+    # Which thresholds are NOT the spec's, so a caller can tell "the trader set
+    # this" from "this is what the spec shipped". Filled in by build() by
+    # comparing values, not by recording what arrived in `overrides` — see there.
     supplied: list = field(default_factory=list)
 
     # ---- access -------------------------------------------------------
@@ -140,12 +141,10 @@ def build(overrides: dict | None = None) -> Config:
     string that only fails to parse at 09:59 costs the day.
     """
     vals = dict(DEFAULTS)
-    supplied: list[str] = []
     for k, v in (overrides or {}).items():
         if v is None:
             continue          # an explicit null in settings means "use default"
         vals[k] = v
-        supplied.append(k)
 
     if vals["mode"] not in MODES:
         raise ConfigError(
@@ -202,6 +201,34 @@ def build(overrides: dict | None = None) -> Config:
                 f"Set manual_put_level / manual_call_level, or use "
                 f"level_mode=opening_range.")
 
+    # Which numbers are NOT the spec's — worked out here, after every value has
+    # been normalised, and compared by VALUE rather than by whether the key
+    # arrived in `overrides`. settings.save() persists the whole merged state,
+    # so every threshold is present in settings.json whether or not anyone ever
+    # typed it; an origin-based list would name all twenty-five and tell the
+    # operator nothing. "These three are yours" is the question the status page
+    # exists to answer, and it is only answerable by comparison.
+    supplied = sorted(k for k in vals if k in DEFAULTS and vals[k] != DEFAULTS[k])
+
     cfg = Config(values=vals)
     cfg.supplied = supplied
     return cfg
+
+
+# The two switches that decide whether the bot runs at all. They are settings,
+# not thresholds: build() validates thresholds, and "should this talk to
+# Telegram" is a question about the deployment rather than about the market.
+SWITCHES = ("enabled", "notify")
+
+
+def from_settings(st: dict | None) -> tuple[Config, dict]:
+    """(Config, switches) from the app's settings.json section.
+
+    Split in two on purpose. A bad threshold must stop the bot from starting —
+    a time string that only fails at 09:59 costs the day — but a bad or missing
+    switch must not, because the fallback (off, and silent) is the safe one.
+    """
+    st = st if isinstance(st, dict) else {}
+    switches = {k: bool(st.get(k, False)) for k in SWITCHES}
+    thresholds = {k: v for k, v in st.items() if k not in SWITCHES}
+    return build(thresholds), switches

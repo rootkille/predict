@@ -228,6 +228,39 @@ def _live_loop() -> None:
             print(f"[live] tick failed: {e}", flush=True)
 
 
+def _signalbot_loop() -> None:
+    """The XSP paper-trade signal bot's day (spec §6/§7), on the same 30s beat
+    as everything else in this container.
+
+    It is a separate timetable from the batch jobs above and does not share
+    their locks, because it does not need them: the bot's own claim table
+    (signalbot.store.sent_log) is what stops PLAN going out twice, and a
+    30-second beat inside one minute is answered by that claim rather than by
+    a file lock.
+
+    Three things this thread is deliberately unable to do:
+
+      * Place a real order. signalbot.config.MODES is ("paper",) and the spec
+        forbids anything else in v1.
+      * Talk to Telegram unless settings.signalbot.notify is on. With it off
+        every message is built, logged and readable at /api/signalbot, and
+        nothing is sent — which is what a first day of a new engine should get.
+      * Trade on a day it cannot read. A feed that fails returns None, rules
+        refuses, and the day continues with a DATA WARNING.
+    """
+    import time as _time
+    print("[signalbot] thread started — off until settings.signalbot.enabled "
+          "is turned on", flush=True)
+    while True:
+        _time.sleep(30)
+        try:
+            from .signalbot import run as signalbot_run
+            for line in signalbot_run.tick(source="app"):
+                print(line, flush=True)
+        except Exception as e:
+            print(f"[signalbot] tick failed: {e}", flush=True)
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     import threading
@@ -237,6 +270,8 @@ async def _lifespan(_app: FastAPI):
     threading.Thread(target=_scheduler_loop, name="scheduler",
                      daemon=True).start()
     threading.Thread(target=_live_loop, name="live-fills",
+                     daemon=True).start()
+    threading.Thread(target=_signalbot_loop, name="signalbot",
                      daemon=True).start()
     yield
 
@@ -750,6 +785,18 @@ def api_broker_sync(qty: int = 1):
     that ran."""
     from . import options
     return options.broker_sync(qty=qty)
+
+
+@app.get("/api/signalbot")
+def api_signalbot():
+    """The signal bot's state: switches, resolved thresholds, today's levels,
+    today's trade, and the messages this process has produced.
+
+    Read-only. It never ticks the bot — the bot runs on its own thread — and
+    it never sends: whether a message reaches Telegram is decided by
+    settings.signalbot.notify inside the thread, not by anything here."""
+    from .signalbot import run
+    return run.status()
 
 
 @app.get("/api/system")

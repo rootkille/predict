@@ -16,6 +16,13 @@ import os
 
 from . import atomicio, config
 
+# Imported at module scope, not inside _defaults(): the signal bot's thresholds
+# belong in DEFAULTS itself, and a DEFAULTS that only reaches them at load time
+# would make `settings.load() == settings.DEFAULTS` false on a fresh install —
+# which is the one thing that invariant is there to catch. signalbot.config
+# imports nothing from this package, so there is no cycle.
+from .signalbot import config as signalbot_config
+
 SETTINGS_FILE = config._ROOT / "settings.json"
 
 DEFAULTS = {
@@ -76,6 +83,16 @@ DEFAULTS = {
         "enabled": False,
         "place_orders": False,
     },
+    # The signal bot. Its ~25 thresholds are NOT retyped here —
+    # signalbot.config.DEFAULTS is the single copy of them and is spliced in
+    # below, so there is one place to change a threshold and no way for the
+    # two lists to drift. Two lists is exactly the failure the spec's "keep
+    # every one of them in config" is guarding against.
+    #
+    # Only these two are written here, because only these two are decisions
+    # about the deployment rather than about the market.
+    "signalbot": {"enabled": False, "notify": False,
+                  **signalbot_config.DEFAULTS},
 }
 
 # Whitelist the PATCH endpoint accepts: {section: {key: python type}}.
@@ -94,6 +111,43 @@ WRITABLE = {
     # No keys here — only the two switches. An endpoint that accepted a secret
     # would be an endpoint that stores and echoes one.
     "broker": {"enabled": bool, "place_orders": bool},
+    # Spec §3: "The thresholds below are untested starting points. Keep every
+    # one of them in config." They live in signalbot.config.DEFAULTS; this
+    # section is how one of them gets changed without editing a .py file, and
+    # the types here are what signalbot.config.build() then validates.
+    #
+    # The manual levels are absent on purpose. They default to null and
+    # _type_ok has no type for null, so a value written through the API would
+    # be dropped rather than stored — better to leave them out than to accept
+    # a write that silently does nothing.
+    "signalbot": {
+        "enabled": bool,     # off by default: a live timetable is the
+                             # operator's decision, not a deploy side effect
+        "notify": bool,      # off means build, log and show every message and
+                             # send none — the dry run a new engine earns
+        "mode": str,
+        "level_mode": str,
+        "timezone": str,
+        "expiry": str,
+        "entry_start": str,
+        "entry_end": str,
+        "hard_exit": str,
+        "opening_start": str,
+        "plan_at": str,
+        "summary_at": str,
+        "confirm_candles": float,
+        "contracts": float,
+        "max_trades_per_day": float,
+        "opening_range_minutes": float,
+        "update_every_min": float,
+        "warn_cooldown_min": float,
+        "quote_max_age_sec": float,
+        "max_chase_points": float,
+        "max_spread_usd": float,
+        "max_cost_usd": float,
+        "stop_pct": float,
+        "target_pct": float,
+    },
 }
 
 
@@ -221,6 +275,12 @@ def tg_dm_chat() -> str:
 
 def default_horizon() -> str:
     return load()["predict"]["default_horizon"] or "close"
+
+
+def signalbot() -> dict:
+    """The signal bot's switches and thresholds, type-checked with the defaults
+    merged over the file."""
+    return load()["signalbot"]
 
 
 def api_token() -> str:
