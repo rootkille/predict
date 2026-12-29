@@ -46,8 +46,9 @@ ALPHA_DEFAULT = 0.35        # neutral prior — mirrors stability.ALPHA_BASE
 ALPHA_MIN, ALPHA_MAX = 0.15, 0.90
 EWMA_RATE = 0.15            # delta smoothing
 DEADBAND = 0.005            # |EWMA delta| below this = smoothing is fine
-STEP = 0.08                 # multiplicative move when outside deadband
-MIN_N = 8                   # paired samples before the first move
+STEP = 0.05                 # multiplicative move when outside deadband
+MIN_N = 50                  # paired samples before the first move
+ONE_MOVE_A_DAY = True
 COOLDOWN = 2                # samples skipped after a move (damper)
 QUIET_SETTLE = 12           # consecutive quiet updates => settled
 HISTORY_LEN = 30
@@ -136,14 +137,17 @@ def update_from_score(score: dict) -> dict:
                    "n": st["n"]}
 
         old = float(st["alpha_base"])
+        today = datetime.now(ET).date().isoformat()
         may_move = (st["n"] >= MIN_N and abs(st["ewma_delta"]) > DEADBAND
-                    and st["since_move"] > COOLDOWN)
+                    and st["since_move"] > COOLDOWN
+                    and not (ONE_MOVE_A_DAY and st.get("moved_on") == today))   # at most one a day
         if may_move:
             new = old * (1 - STEP) if st["ewma_delta"] > 0 else old * (1 + STEP)
             new = round(min(max(new, ALPHA_MIN), ALPHA_MAX), 4)
             if abs(new - old) > 1e-4:
                 st["alpha_base"] = new
                 st["since_move"] = 0
+                st["moved_on"] = today
                 st["quiet"] = 0
                 st["settled"] = False
                 winner = "stabilized" if st["ewma_delta"] > 0 else "raw"

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import urllib.error
 import urllib.request
 
 from . import config
@@ -38,6 +39,21 @@ class IncompleteResponse(RuntimeError):
     problem into `KeyError: 'content'` — which names neither the model, nor the
     budget, nor what to do about it.
     """
+
+
+class ModelError(RuntimeError):
+    """The model could not answer. The text is written for the page."""
+
+
+# What the last real chat did. Being LISTED is not being able to answer: a
+# model too big for memory is listed by /v1/models and fails every chat.
+LAST_CHAT: dict = {"ok": None, "error": None, "at": None}
+MODEL_ERRORS = {
+    401: "The model server refused the API key",
+    403: "The model server refused the API key",
+    404: "The model is not available in oMLX",
+    507: "The model does not fit in this Mac's available memory",
+}
 
 
 def detect_model() -> str:
@@ -111,6 +127,8 @@ def chat(system: str, user: str, temperature: float = 0.3, max_tokens: int = 819
     # contract). Records store the seed they were drawn with for provenance.
     if seed is not None:
         body["seed"] = seed
+    if config.OMLX_THINKING in ("0", "false", "no", "off"):
+        body["chat_template_kwargs"] = {"enable_thinking": False}
     payload = json.dumps(body).encode()
     req = urllib.request.Request(
         config.OMLX_BASE_URL.rstrip("/") + "/chat/completions",
@@ -121,9 +139,33 @@ def chat(system: str, user: str, temperature: float = 0.3, max_tokens: int = 819
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=config.OMLX_TIMEOUT) as r:
-        resp = json.loads(r.read())
-    return _answer(resp, model, max_tokens)
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+
+    def note(ok: bool, why: str | None = None):
+        LAST_CHAT.update(ok=ok, error=why,
+                         at=datetime.now(ZoneInfo("America/New_York")).strftime("%H:%M"))
+
+    try:
+        with urllib.request.urlopen(req, timeout=config.OMLX_TIMEOUT) as r:
+            resp = json.loads(r.read())
+        text = _answer(resp, model, max_tokens)
+    except urllib.error.HTTPError as e:
+        why = MODEL_ERRORS.get(e.code, f"The model server answered with error {e.code}")
+        note(False, why)
+        try:                                  # the server's own words, for the log
+            print(f"[llm] {model}: HTTP {e.code} {e.read()[:300]!r}", flush=True)
+        except Exception:
+            pass
+        raise ModelError(why) from None
+    except IncompleteResponse:
+        note(False, "The model answered, but its answer was empty")
+        raise
+    except OSError:
+        note(False, "The model server did not answer")
+        raise ModelError(LAST_CHAT["error"]) from None
+    note(True)
+    return text
 
 
 def _answer(resp: dict, model: str, max_tokens: int) -> str:

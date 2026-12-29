@@ -88,7 +88,7 @@ def _tick_env(monkeypatch, analyze_impl):
 def test_run_due_retries_failed_slot_and_alerts_once(datadir, monkeypatch):
     calls = {"n": 0}
 
-    def boom(symbol, horizon):
+    def boom(symbol, horizon, trigger=None):
         calls["n"] += 1
         raise RuntimeError("llm down")
 
@@ -107,7 +107,7 @@ def test_run_due_retries_failed_slot_and_alerts_once(datadir, monkeypatch):
 def test_run_due_success_claims_slot_and_skips_second_tick(datadir, monkeypatch):
     calls = {"n": 0}
 
-    def ok(symbol, horizon):
+    def ok(symbol, horizon, trigger=None):
         calls["n"] += 1
         return {"prediction": {"point_prediction": 744.0, "direction": "up",
                                "prob_up": 0.62},
@@ -150,7 +150,7 @@ def test_day_call_runs_once_per_session_on_the_close_horizon(datadir, monkeypatc
     paper book was being driven by slot calls."""
     horizons = []
 
-    def ok(symbol, horizon):
+    def ok(symbol, horizon, trigger=None):
         horizons.append((symbol, horizon))
         return {"prediction": {"direction": "up", "prob_up": 0.66},
                 "features": {"horizon_sigma_pct": 0.72},
@@ -174,7 +174,7 @@ def test_a_missed_day_call_still_fires_later_in_the_session(datadir, monkeypatch
     floor and the lock is the guard, so 10:15 still gets its call."""
     horizons = []
 
-    def ok(symbol, horizon):
+    def ok(symbol, horizon, trigger=None):
         horizons.append(horizon)
         return {"prediction": {"direction": "down", "prob_up": 0.31},
                 "features": {}, "options_signal": {"action": "PUT"}}
@@ -188,7 +188,7 @@ def test_a_missed_day_call_still_fires_later_in_the_session(datadir, monkeypatch
 def test_a_failed_day_call_releases_the_claim_and_alerts_once(datadir, monkeypatch):
     calls = {"n": 0}
 
-    def boom(symbol, horizon):
+    def boom(symbol, horizon, trigger=None):
         calls["n"] += 1
         raise RuntimeError("llm down")
 

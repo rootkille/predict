@@ -1,0 +1,3317 @@
+diff --git a/CHANGES.md b/CHANGES.md
+new file mode 100644
+index 0000000..9d97637
+--- /dev/null
++++ b/CHANGES.md
+@@ -0,0 +1,164 @@
++# Changes
++
++Base: commit e088393. Tests: 942 pass.
++
++Data: no forecast file is edited. Undo code with git. Undo data by copying the
++files back from `predictions/backup_<time>/`.
++
++Existing tests that pinned the old behaviour were updated (tuning after 2-15
++results, paper trades without a quote, targets on closed days). Two older tests
++failed whenever they ran during market hours; they are fixed too.
++
++Config added: `predict.direction_up_min` 0.55, `predict.direction_down_max`
++0.45, `predict.price_max_age_sec` 60. In code: 50 results, 5% a day. These are
++cautious starting values, not proven ones.
++
++## Not tested
++- The Docker image build and live Yahoo/model data (neither was reachable).
++  The full flow was run on simulated prices and a stand-in model.
++- Accuracy. Nothing here shows that the forecasts beat a coin flip.
++
++### [P0-1] Past ranges moved with the live price
++Status: fixed
++Cause found: session.board() rebuilt every row around the last price
++Files and functions: session.py board(), _slot_predictions()
++Before: 09:30 range centred on 741.30
++After: Range as issued, or "not recorded"
++Test: test_a_past_row_does_not_move_with_the_live_price (pass)
++Effect on scores: none
++
++### [P0-2] Dec 25 was scored
++Status: fixed
++Cause found: The holiday is in the calendar now, but grading never checked it, so forecasts stored earlier still counted
++Files and functions: scoring.py target_was_open(), valid_entries(), score_record()
++Before: Dec 25 counted as a market day
++After: Closed days and hours excluded
++Test: test_only_open_market_targets_count, test_a_holiday_grade_leaves_the_record (pass)
++Effect on scores: run scripts/migrate_scores.py to see it on your data
++
++### [P0-3] Direction, chance and target disagreed
++Status: fixed
++Cause found: The model's own word was kept after later steps changed the probability and the target
++Files and functions: validate.py resolve_direction(); analyze.py; options.py; ticket.py; session.py plan_row()
++Before: UP 60% with a target below spot
++After: One rule on the final chance; a conflict means no direction and no trade
++Test: test_no_output_contradicts_itself, test_the_exact_case_from_the_page (pass)
++Effect on scores: direction is re-judged by the same rule
++
++### [P0-4] Market IV too low
++Status: fixed
++Cause found: Yahoo's own IV column was shown as is. App vol also treated a part-day forecast as a full day
++Files and functions: options.py market_iv(); analysis.py annualize()
++Before: 3.6%
++After: 6.6% in the test case. Solved from the quotes on trading time; uses the call/put pair for the index level
++Test: test_market_iv_uses_the_trading_clock (pass)
++Effect on scores: none
++
++### [P0-5] Risk understated
++Status: fixed
++Cause found: Model value was labelled 'at risk'. The ticket and Telegram also divided the per-contract loss by 100
++Files and functions: options.py max_loss_usd(); ticket.py; telegram.py fmt_ticket(); index.html
++Before: $48, and $0.88 style worst cases
++After: Ask x 100 + commission, for example $88. No live ask, no trade
++Test: test_max_loss_is_the_ask_plus_commission, test_the_page_and_telegram_show_contract_dollars (pass)
++Effect on scores: none
++
++### [P0-6] Tuned on tiny samples, counted outcomes twice
++Status: fixed
++Cause found: The score job and a new analysis can grade the same forecast at the same moment, and both taught the tuner
++Files and functions: adaptive.py update(), roll_daily(); tuning.py; scoring.py bias_correction()
++Before: 0.89 to 0.61 in an hour
++After: Each outcome once; nothing applied before 50; one step of at most 5% a day; 30-minute and longer forecasts learn separately
++Test: test_the_same_outcome_counts_once, test_nothing_is_applied_before_fifty_then_five_percent_a_day (pass)
++Effect on scores: corrections return to neutral until 50 results
++
++### [P1-1] Brier and hit rate did not fit together
++Status: fixed
++Cause found: Hit rate used the target's side, Brier used the probability
++Files and functions: scoring.py direction_call(), _dir_rate(), _trend()
++Before: Two different samples
++After: Both use the probability; sample sizes returned. A direction is right if the price moved that way at all, so 50% is a fair yardstick
++Test: test_direction_uses_fifty_percent_as_a_fair_yardstick (pass)
++Effect on scores: hit rate changes
++
++### [P1-2] Timeframes pooled
++Status: fixed
++Cause found: One list for every horizon
++Files and functions: scoring.py horizon_record(); /api/record
++Before: One blended figure
++After: One row per timeframe, 95% interval, 'Not proven' label. The old pooled figures remain under Details, labelled as mixed
++Test: test_horizons_are_not_pooled_and_reruns_not_counted (pass)
++Effect on scores: new table
++
++### [P1-3] Overlapping forecasts counted
++Status: fixed
++Cause found: Every run was scored
++Files and functions: scoring.py headline(); analyze.py trigger
++Before: 13:35 and 13:45 both counted
++After: One scheduled forecast per window
++Test: test_horizons_are_not_pooled_and_reruns_not_counted (pass)
++Effect on scores: fewer, independent results
++
++### [P1-4] Blank slots
++Status: fixed
++Cause found: An unreadable model answer was stored and marked the slot done
++Files and functions: analyze.py (one retry); session.py
++Before: Empty rows
++After: Retry once, then MISSED with the reason
++Test: test_an_unreadable_forecast_says_so (pass)
++Effect on scores: none
++
++### [P1-5] Unclear $/ct, optimistic paper trades
++Status: fixed
++Cause found: Estimates had no label. Paper trades bought at the mid and settled against the entry price, not the strike
++Files and functions: options.py maybe_open(), grade_open(), check_exits(), stats(); index.html
++Before: '-$36/ct'
++After: 'est. move'; buy at ask, sell at bid, commission, settle on strike; total in dollars
++Test: test_paper_buys_at_the_ask_and_settles_on_the_strike (pass)
++Effect on scores: new paper trades look worse and more real; old ones are unchanged
++
++### [P1-6] Old prices
++Status: fixed
++Cause found: Age was shown in small print only
++Files and functions: quality.py price_age_sec(); ticket.py; card.py
++Before: 15-min lag note
++After: Over 60 seconds old: 'Price delayed', no trade. Yahoo does not say how old an option quote is, so check your broker
++Test: test_an_old_price_blocks_the_trade (pass)
++Effect on scores: none
++
++### [P2] Beginner screen
++Status: fixed
++Cause found: Three verdicts on one page
++Files and functions: card.py; /api/card; index.html
++Before: Day, 30-min and PLAN together
++After: One card, one timeframe, plain words. The rest is under Details
++Test: test_card_reasons_are_plain_and_not_repeated (pass)
++Effect on scores: none
++
++### [TG] Telegram switch
++Status: fixed
++Cause found: 'Off' still checked Telegram for commands every 15 seconds
++Files and functions: settings.py tg_enabled(); telegram.py _post(); compose.yaml; env.example
++Before: Calls while off
++After: TELEGRAM_ENABLED=false stops all calls on this machine
++Test: test_telegram_off_opens_no_connection (pass)
++Effect on scores: none
++
++### [X1] Downward drift alarm never fired (not in the spec)
++Status: fixed
++Cause found: Wrong sign in the check
++Files and functions: adaptive.py _learn()
++Before: Only upward drift detected
++After: Both directions
++Test: test_a_downward_drift_is_detected (pass)
++Effect on scores: none
++
++### [X2] Learned range width was never used (not in the spec)
++Status: fixed
++Cause found: Calculated and shown, never multiplied in
++Files and functions: adaptive.py apply_to_feats(); validate.py
++Before: No effect
++After: Applied once 50 results exist
++Test: test_the_learned_band_scale_reaches_the_band (pass)
++Effect on scores: none until 50 results
++
+diff --git a/README.md b/README.md
+index 8f7f503..d966e94 100644
+--- a/README.md
++++ b/README.md
+@@ -17,6 +17,30 @@ Or manually:
+ uv run python -m predict.app
+ ```
+ 
++## Settings for one machine
++
++Copy `env.example` to `.env`. It sets the port, the container name and whether
++this machine may use Telegram. `TELEGRAM_ENABLED=false` stops every Telegram
++call and cannot be undone from the Settings page.
++
++Never run two copies against the same `predictions/` folder.
++
++## Daily routine: learn from new data without fooling yourself
++
++| When | What happens | Who |
++|---|---|---|
++| Every 30 min | Finished forecasts are graded once | automatic |
++| After the close | Learned corrections move at most 5%, and only after 50 graded forecasts for that timeframe | automatic |
++| Friday | Read "Accuracy by timeframe" and the paper results. Change nothing if the label says "Not proven" | you |
++| Monthly | Test ONE change on older days, then on newer days it has not seen. Keep it only if it wins on both | you |
++
++"Not proven" stays until 100 direction calls over 20 trading days, with the low
++end of the interval above 50% and a smaller error than "price does not change".
++If that never happens, drop the direction call and keep the range.
++
++To see the corrected history: `uv run python scripts/migrate_scores.py`
++(report only). Add `--apply` with the app stopped to save it; a backup is made.
++
+ ## Container (OrbStack) — the live runtime
+ 
+ Cutover completed 2026-12-24: the container is now the ONLY runtime and the
+diff --git a/compose.yaml b/compose.yaml
+index f90fb30..df3f775 100644
+--- a/compose.yaml
++++ b/compose.yaml
+@@ -11,16 +11,19 @@
+ services:
+   predict:
+     build: .
+-    container_name: predict
++    container_name: ${PREDICT_CONTAINER:-predict}
+     restart: unless-stopped
+     ports:
+-      - "8777:8777" # LAN URL unchanged: http://192.168.2.66:8777
++      - "${PREDICT_PORT:-8777}:8777"
+     environment:
+       # oMLX serves on the HOST (:18000). Inside the container "localhost"
+       # is the container itself; OrbStack resolves host.docker.internal to
+       # the Mac (extra_hosts below keeps this portable to other runtimes).
+       OMLX_BASE_URL: http://host.docker.internal:18000/v1
+       TZ: America/New_York
++      # "false" stops every Telegram call from this machine, whatever the
++      # Settings page says. Set it in .env where Telegram is blocked.
++      TELEGRAM_ENABLED: ${TELEGRAM_ENABLED:-true}
+     extra_hosts:
+       - "host.docker.internal:host-gateway"
+     volumes:
+diff --git a/env.example b/env.example
+new file mode 100644
+index 0000000..6040459
+--- /dev/null
++++ b/env.example
+@@ -0,0 +1,14 @@
++# Copy to .env. Compose and the app both read it. Never commit .env.
++# Keep comments on their own lines.
++
++# false = no Telegram calls from this machine, whatever Settings says
++TELEGRAM_ENABLED=false
++
++# Use another port if 8777 is already taken
++PREDICT_PORT=8778
++PREDICT_CONTAINER=predict-v2
++
++# TELEGRAM_BOT_TOKEN=
++# TELEGRAM_CHAT_ID=
++# Shared password for the API on your network
++# PREDICT_TOKEN=
+diff --git a/run.sh b/run.sh
+index 586a008..d987b19 100755
+--- a/run.sh
++++ b/run.sh
+@@ -1,6 +1,9 @@
+ #!/bin/zsh
+-# Launch the predict web UI
++# Launch the predict web UI without Docker
+ export PATH="$HOME/.local/bin:$PATH"
+ cd "$(dirname "$0")"
+-echo "Starting predict at http://127.0.0.1:8777  (oMLX: ${OMLX_BASE_URL:-http://localhost:18000/v1})"
++# same setting Docker uses, so one .env covers both
++PORT="$(sed -n 's/^PREDICT_PORT=//p' .env 2>/dev/null | tail -1)"
++export PREDICT_LISTEN_PORT="${PREDICT_LISTEN_PORT:-${PORT:-8777}}"
++echo "Starting predict at http://127.0.0.1:${PREDICT_LISTEN_PORT}  (oMLX: ${OMLX_BASE_URL:-http://localhost:18000/v1})"
+ exec uv run python -m predict.app
+diff --git a/scripts/migrate_scores.py b/scripts/migrate_scores.py
+new file mode 100644
+index 0000000..97e3106
+--- /dev/null
++++ b/scripts/migrate_scores.py
+@@ -0,0 +1,89 @@
++"""Rebuild the scores and the learned corrections. Forecast files are not touched.
++
++    python scripts/migrate_scores.py            # report only
++    python scripts/migrate_scores.py --apply    # back up, then rebuild
++
++Stop the app first when using --apply. Undo: copy the two files back from
++predictions/backup_<time>/.
++"""
++from __future__ import annotations
++
++import json
++import shutil
++import sys
++from datetime import datetime
++
++from predict import adaptive, atomicio, config, scoring, tuning
++
++
++def pooled_old(card: list) -> dict:
++    """The record as the old page computed it."""
++    e = [x for x in card if "error" not in x
++         and "approximate" not in (x.get("actual_method") or "")]
++    hit = [x["direction_hit"] for x in e if "direction_hit" in x]
++    return {"scored": len(e),
++            "direction": round(sum(hit) / len(hit), 3) if hit else None,
++            "days": sorted({(x.get("target_et") or "")[:10] for x in e})}
++
++
++def main() -> int:
++    card = scoring.load_scorecard()
++    recs = {(r.get("symbol"), (r.get("horizon") or {}).get("target_et"),
++             r.get("created_at")): r for _c, _f, r in scoring.iter_records()}
++    for e in card:                      # derived copies, needed by the record
++        r = recs.get((e.get("symbol"), e.get("target_et"), e.get("created_at")))
++        if r:
++            e.setdefault("prob_up", (r.get("prediction") or {}).get("prob_up"))
++            e.setdefault("trigger", r.get("trigger"))
++    closed = [e for e in card if e.get("target_et")
++              and not scoring.target_was_open(e["target_et"])]
++    print("OLD:", json.dumps(pooled_old(card)))
++    print(f"Excluded, market closed at the target: {len(closed)}",
++          sorted({e["target_et"][:10] for e in closed}))
++    keep = scoring.load_scorecard
++    scoring.load_scorecard = lambda: card
++    try:
++        for sym in sorted({e.get("symbol") for e in card if e.get("symbol")}):
++            for row in scoring.horizon_record(sym):
++                print("NEW:", sym, json.dumps(row))
++    finally:
++        scoring.load_scorecard = keep
++    if "--apply" not in sys.argv:
++        print("Report only. Nothing was changed.")
++        return 0
++
++    back = config.DATA_DIR / f"backup_{datetime.now(scoring.ET):%Y%m%d_%H%M%S}"
++    back.mkdir()
++    for f in (scoring.SCORECARD, adaptive.STATE, tuning.STATE):
++        if f.exists():
++            shutil.copy2(f, back / f.name)
++    atomicio.write_json(scoring.SCORECARD, card)
++    # Relearn from zero: each valid outcome once, in time order. Reset epochs
++    # are kept, so evidence discarded on purpose stays discarded.
++    epochs = {s: adaptive.reset_epoch(s) for s in adaptive.all_summaries()}
++    atomicio.write_json(adaptive.STATE, adaptive._empty())
++    for s, ep in epochs.items():
++        if ep:
++            st = adaptive.load_state(s)
++            st["reset_epoch"] = ep
++            adaptive.save_state(st, s)
++    tuning.reset()
++    n = 0
++    for e in sorted(card, key=lambda x: str(x.get("created_at"))):
++        if ("error" in e or "approximate" in (e.get("actual_method") or "")
++                or e.get("target_et") and not scoring.target_was_open(e["target_et"])):
++            continue
++        ep = epochs.get(e.get("symbol"))
++        if ep and str(e.get("created_at") or "")[:19] < ep[:19]:
++            continue
++        r = recs.get((e.get("symbol"), e.get("target_et"), e.get("created_at"))) or {}
++        adaptive.update({**e, "_prob_up": e.get("prob_up"), "_pred_sigma_pct":
++                         (r.get("snapshot_at_analysis") or {}).get("sigma_pct")})
++        tuning.update_from_score(e)
++        n += 1
++    print(f"Relearned from {n} outcomes. Backup: {back}")
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/src/predict/adaptive.py b/src/predict/adaptive.py
+index 1c9e7e6..796e805 100644
+--- a/src/predict/adaptive.py
++++ b/src/predict/adaptive.py
+@@ -52,6 +52,12 @@ CUSUM_H_SIGMAS = 4.0       # trigger threshold
+ DRIFT_EXTRA_WIDEN = 1.10   # +10% band width while drift is active
+ DRIFT_EXPIRY_UPDATES = 10  # drift stays "active" this many updates after trigger
+ HISTORY_LEN = 100
++# Collect from the first grade, apply nothing before this many. On 2026-12-28
++# nine grades moved the volatility scale from 0.89 to 0.61 inside an hour.
++MIN_APPLY_N = 50
++MAX_DAILY_STEP = 0.05      # applied values move at most 5% a day, after the close
++SEEN_LEN = 2000            # outcome keys remembered, so none is counted twice
++DAY_SUFFIX = "#DAY"        # longer horizons learn in their own bucket
+ 
+ DEFAULT_STATE = {
+     "band_scale": 1.0,       # raw (pre-shrinkage) multiplier
+@@ -64,6 +70,9 @@ DEFAULT_STATE = {
+               "active": False, "updates_left": 0, "triggers": 0, "last_trigger": None},
+     "history": [],           # newest last; each entry {ts, param, from, to, reason}
+     "n_updates": 0,
++    "applied": {"band": 1.0, "sigma": 1.0, "prob": 0.0},
++    "applied_on": None,      # date of the last daily step
++    "seen": [],
+ }
+ 
+ 
+@@ -106,6 +115,15 @@ def _save_all(all_st: dict) -> None:
+     atomicio.write_json(STATE, all_st)
+ 
+ 
++def _key(symbol: str | None, tmin=None) -> str:
++    """Bucket key. A 30-minute read and a day read are different questions, so
++    past an hour of trading time the evidence goes to SYMBOL#DAY."""
++    key = (symbol or DEFAULT_SYMBOL).upper()
++    if tmin is not None and float(tmin) > 60 and not key.endswith(DAY_SUFFIX):
++        key += DAY_SUFFIX
++    return key
++
++
+ def _bucket(all_st: dict, symbol: str | None) -> dict:
+     key = (symbol or DEFAULT_SYMBOL).upper()
+     st = all_st["symbols"].get(key)
+@@ -158,7 +176,13 @@ def reset(symbol: str | None = None) -> dict:
+     controller silently re-learns the very parameters being discarded)."""
+     key = (symbol or DEFAULT_SYMBOL).upper()
+     all_st = _load_all()
++    # what is already graded stays counted, so a reset cannot be re-learned
++    seen = (all_st["symbols"].get(key) or {}).get("seen", [])
++    if key + DAY_SUFFIX in all_st["symbols"]:
++        reset(key + DAY_SUFFIX)
++        all_st = _load_all()
+     fresh = _fresh_state()
++    fresh["seen"] = seen
+     fresh["reset_epoch"] = datetime.now(ET).isoformat(timespec="seconds")
+     fresh["history"] = [{
+         "ts": datetime.now(ET).isoformat(timespec="seconds"),
+@@ -192,32 +216,80 @@ def _log(st: dict, param: str, frm: float, to: float, reason: str) -> None:
+ 
+ # ---------------------------------------------------------------- read APIs (used by analyze)
+ 
+-def get_band_scale(symbol: str | None = None) -> float:
+-    """Effective multiplier on the 85%-band half-width (shrunk, drift-aware)."""
+-    st = load_state(symbol)
+-    scale = _shrink(st["band_scale"], st["n_band"])
+-    scale = min(max(scale, BAND_MIN), BAND_MAX)
++def _applying(st: dict, count: str) -> bool:
++    return st.get(count, 0) >= MIN_APPLY_N
++
++
++def get_band_scale(symbol: str | None = None, tmin=None) -> float:
++    """Multiplier on the 85%-band half-width. Neutral until MIN_APPLY_N."""
++    st = load_state(_key(symbol, tmin))
++    if not _applying(st, "n_band"):
++        return 1.0
++    scale = st["applied"]["band"]
+     if st.get("drift", {}).get("active"):
+-        scale = min(scale * DRIFT_EXTRA_WIDEN, BAND_MAX)
+-    return round(scale, 4)
++        scale *= DRIFT_EXTRA_WIDEN
++    return round(min(max(scale, BAND_MIN), BAND_MAX), 4)
+ 
+ 
+-def get_sigma_scale(symbol: str | None = None) -> float:
+-    st = load_state(symbol)
+-    return round(min(max(_shrink(st["sigma_scale"], st["n_sigma"]), SIGMA_MIN), SIGMA_MAX), 4)
++def get_sigma_scale(symbol: str | None = None, tmin=None) -> float:
++    st = load_state(_key(symbol, tmin))
++    if not _applying(st, "n_sigma"):
++        return 1.0
++    return round(min(max(st["applied"]["sigma"], SIGMA_MIN), SIGMA_MAX), 4)
+ 
+ 
+-def get_prob_bias(symbol: str | None = None) -> float:
+-    st = load_state(symbol)
+-    if st["n_prob"] < PROB_MIN_N:
+-        return 0.0
+-    return round(_shrink(st["prob_bias"], st["n_prob"], prior=0.0), 4)
++def get_prob_bias(symbol: str | None = None, tmin=None) -> float:
++    st = load_state(_key(symbol, tmin))
++    return round(st["applied"]["prob"], 4) if _applying(st, "n_prob") else 0.0
++
++
++def roll_daily(now: datetime | None = None) -> dict:
++    """Move the APPLIED values one capped step toward what was learned.
++
++    Once per trading day, after the close. Within a session the correction is
++    constant, so a run of quiet slots cannot retune the next one."""
++    now = now or datetime.now(ET)
++    d = now.date()
++    if not config.is_trading_day(d) or \
++            now.hour * 60 + now.minute < config.session_close_min(d):
++        return {}
++    moved: dict = {}
++
++    def _apply(all_st: dict) -> dict:
++        all_st = _migrate(all_st)
++        for key in list(all_st["symbols"]):
++            st = _bucket(all_st, key)
++            if st.get("applied_on") == d.isoformat():
++                continue
++            st["applied_on"] = d.isoformat()
++            for name, raw, count in (("band", "band_scale", "n_band"),
++                                     ("sigma", "sigma_scale", "n_sigma"),
++                                     ("prob", "prob_bias", "n_prob")):
++                if not _applying(st, count):
++                    continue
++                old = st["applied"][name]
++                want = _shrink(st[raw], st[count], 0.0 if name == "prob" else 1.0)
++                cap = MAX_DAILY_STEP if name == "prob" else old * MAX_DAILY_STEP
++                new = round(old + min(max(want - old, -cap), cap), 4)
++                if new != old:
++                    st["applied"][name] = new
++                    moved.setdefault(key, {})[name] = [old, new]
++                    _log(st, f"applied_{name}", old, new,
++                         f"daily step toward {want:.3f} (n={st[count]})")
++            st["history"] = st.get("history", [])[-HISTORY_LEN:]
++        return all_st
++
++    atomicio.update_json(STATE, _apply, _empty())
++    return moved
+ 
+ 
+-def summary(symbol: str | None = None) -> dict:
++def summary(symbol: str | None = None, tmin=None) -> dict:
++    symbol = _key(symbol, tmin)
+     st = load_state(symbol)
+     return {
+-        "symbol": (symbol or DEFAULT_SYMBOL).upper(),
++        "symbol": symbol,
++        "min_apply_n": MIN_APPLY_N,
++        "applying": any(_applying(st, k) for k in ("n_band", "n_sigma", "n_prob")),
+         "band_scale_applied": get_band_scale(symbol),
+         "sigma_scale_applied": get_sigma_scale(symbol),
+         "prob_bias_applied": get_prob_bias(symbol),
+@@ -250,8 +322,35 @@ def update(score: dict) -> dict:
+     spot_at_analysis, actual, and the source record's features (passed via
+     score["_pred_sigma_pct"] set by scoring.score_all).
+     Returns a dict describing every change made (for the audit log).
++
++    ONE OUTCOME COUNTS ONCE. The :00/:30 score pass (a subprocess) and the
++    analysis that starts in the same minute both call score_all(). The
++    scorecard merge dropped the second grade, but the controller had already
++    learned from both. The key check and the update share one locked write.
+     """
+-    st = load_state(score.get("symbol"))
++    bucket = _key(score.get("symbol"), score.get("horizon_tmin"))
++    ident = "|".join(str(score.get(k) or "") for k in ("target_et", "created_at"))
++    result: dict = {}
++
++    def _apply(all_st: dict) -> dict:
++        result.clear()
++        all_st = _migrate(all_st)
++        st = _bucket(all_st, bucket)
++        if ident != "|" and ident in st["seen"]:
++            result["duplicate"] = "already counted"
++            return all_st
++        result.update(_learn(st, score))
++        if ident != "|":
++            st["seen"] = (st["seen"] + [ident])[-SEEN_LEN:]
++        st["history"] = st.get("history", [])[-HISTORY_LEN:]
++        return all_st
++
++    atomicio.update_json(STATE, _apply, _empty())
++    return dict(result)
++
++
++def _learn(st: dict, score: dict) -> dict:
++    """Fold one outcome into the RAW learned values of one bucket, in place."""
+     changes = {}
+ 
+     # 1) band scale — ACI multiplicative update (asymmetric: widen fast)
+@@ -323,8 +422,11 @@ def update(score: dict) -> dict:
+                 d["active"] = False
+                 changes["drift"] = "drift window expired — returning to normal band scale"
+                 _log(st, "drift", 1, 0, "drift window expired")
+-        if (d["cusum_pos"] > CUSUM_H_SIGMAS * s or d["cusum_neg"] > CUSUM_H_SIGMAS * s) and not d.get("active"):
+-            direction = "upward" if d["cusum_pos"] > 0 else "downward"
++        if (d["cusum_pos"] > CUSUM_H_SIGMAS * s or d["cusum_neg"] < -CUSUM_H_SIGMAS * s) and not d.get("active"):
++            # cusum_neg is clamped to <= 0, so the old test for it being ABOVE
++            # +H could never pass: a downward drift was never reported.
++            direction = ("upward" if d["cusum_pos"] > CUSUM_H_SIGMAS * s
++                         else "downward")
+             d["active"] = True
+             d["updates_left"] = DRIFT_EXPIRY_UPDATES
+             d["triggers"] = d.get("triggers", 0) + 1
+@@ -335,7 +437,6 @@ def update(score: dict) -> dict:
+             _log(st, "drift", 0, 1, f"CUSUM trigger {direction}; temp widening active")
+ 
+     st["n_updates"] = st.get("n_updates", 0) + 1
+-    save_state(st, score.get("symbol"))
+     return changes
+ 
+ 
+@@ -347,6 +448,8 @@ def apply_to_feats(feats: dict, symbol: str | None = None) -> dict:
+     so the LLM, the bands, and the guardrails all share one calibrated view.
+     Returns notes describing what was applied."""
+     notes = {}
++    tmin = (feats.get("horizon") or {}).get("trading_minutes_ahead")
++    symbol = _key(symbol, tmin)
+     bs, ss = get_band_scale(symbol), get_sigma_scale(symbol)
+     sigma = feats.get("horizon_sigma_pct")
+     if sigma:
+@@ -359,21 +462,24 @@ def apply_to_feats(feats: dict, symbol: str | None = None) -> dict:
+         s = feats["horizon_sigma_pct"] / 100.0
+         feats["bands"] = {
+             "one_sigma": [round(center * (1 - s), 2), round(center * (1 + s), 2)],
+-            "eighty_five": [round(center * (1 - 1.44 * s), 2), round(center * (1 + 1.44 * s), 2)],
++            # bs was computed and announced but never multiplied in
++            "eighty_five": [round(center * (1 - 1.44 * bs * s), 2), round(center * (1 + 1.44 * bs * s), 2)],
+             "two_sigma": [round(center * (1 - 2 * s), 2), round(center * (1 + 2 * s), 2)],
+         }
++        feats["band_scale"] = bs
+         if abs(bs - 1.0) > 0.01:
+-            notes["band"] = f"85% band will be widened x{bs} (learned from scored history)"
+-        if load_state(symbol).get("drift", {}).get("active"):
++            notes["band"] = f"85% band scaled x{bs} (learned from scored history)"
++        if bs != 1.0 and load_state(symbol).get("drift", {}).get("active"):
+             notes["drift"] = "REGIME DRIFT active — extra widening applied to all bands"
+     return notes
+ 
+ 
+-def apply_to_prediction(parsed: dict | None, symbol: str | None = None) -> dict | None:
++def apply_to_prediction(parsed: dict | None, symbol: str | None = None,
++                        tmin=None) -> dict | None:
+     """Apply the learned prob_up bias (logit shift). Runs before validation."""
+     if not parsed or parsed.get("prob_up") is None:
+         return parsed
+-    bias = get_prob_bias(symbol)
++    bias = get_prob_bias(symbol, tmin)
+     if abs(bias) < 0.01:
+         return parsed
+     z = _logit(float(parsed["prob_up"])) + bias
+diff --git a/src/predict/analysis.py b/src/predict/analysis.py
+index 71686de..8a010c6 100644
+--- a/src/predict/analysis.py
++++ b/src/predict/analysis.py
+@@ -70,14 +70,17 @@ EVIDENCE = [
+ ]
+ 
+ 
+-def annualize(sigma_pct: float | None) -> float | None:
++def annualize(sigma_pct: float | None, minutes: float | None = None) -> float | None:
+     """A horizon sigma in percent, restated annually so it can sit beside the
+     market's quoted IV. Both are percent-per-sqrt(year); without this the app's
+     number and the exchange's number are not comparable and a gap between them
+     would be meaningless."""
+     if sigma_pct is None:
+         return None
+-    return round(float(sigma_pct) * (TRADING_DAYS ** 0.5), 2)
++    # A "close" read made at 11:22 covers 278 minutes, not a full 390. Scaling
++    # it as a whole day understated the app's own vol.
++    days = float(minutes) / 390.0 if minutes else 1.0
++    return round(float(sigma_pct) * ((TRADING_DAYS / days) ** 0.5), 2)
+ 
+ 
+ def _side_charge(row: dict, spot: float | None, sigma_pct: float | None,
+@@ -163,7 +166,12 @@ def build(symbol: str) -> dict:
+             if not cands or not spot:
+                 return None
+             row = min(cands, key=lambda r: abs(float(r["strike"]) - float(spot)))
+-            return _side_charge(row, spot, sigma_pct, cost_pct, side)
++            out = _side_charge(row, spot, sigma_pct, cost_pct, side)
++            if out:
++                m = options_mod.market_iv(chain, spot, row["strike"], side)
++                out["market_iv_pct"] = m["iv_pct"] if m else None
++                out["iv_basis"] = m
++            return out
+ 
+         charge = {"expiry": chain.get("expiry"),
+                   "spot_ref": chain.get("spot_ref"),
+@@ -173,7 +181,7 @@ def build(symbol: str) -> dict:
+         if charge["CALL"] is None and charge["PUT"] is None:
+             charge = None
+ 
+-    app_vol = annualize(sigma_pct)
++    app_vol = annualize(sigma_pct, tk.get("sigma_minutes"))
+     vol = {"app_annualized_pct": app_vol, "gap_pp": None, "note": None,
+            "sides": {}}
+     if charge:
+diff --git a/src/predict/analyze.py b/src/predict/analyze.py
+index eecaf59..e17af3c 100644
+--- a/src/predict/analyze.py
++++ b/src/predict/analyze.py
+@@ -187,8 +187,8 @@ def build_briefing(symbol: str, collected: dict, feats: dict,
+ 
+     # --- self-healing controller state (already baked into the numbers above) ---
+     try:
+-        ad = adaptive.summary(symbol)
+-        if ad["n_updates"] > 0:
++        ad = adaptive.summary(symbol, h.get("trading_minutes_ahead"))
++        if ad["applying"]:
+             parts.append("\n## Self-calibration (already applied to the numbers above — respect it)")
+             parts.append(f"  band scale x{ad['band_scale_applied']} (from {ad['n_band']} graded) | "
+                          f"sigma scale x{ad['sigma_scale_applied']} (from {ad['n_sigma']}) | "
+@@ -348,13 +348,17 @@ def parse_scenarios(report: str, valid_slots: list[str]) -> list[dict] | None:
+     return out or None
+ 
+ 
+-def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
++def analyze(symbol: str, horizon: str, mode: str = "live",
++            trigger: str = "manual") -> dict:
+     """Full pipeline: score-due -> collect -> quality -> features -> LLM -> validate -> store.
+ 
+     mode: "live" (default) samples at temperature with conditional re-reads
+     near verdict boundaries; "audit" forces greedy decoding (temperature 0,
+     fixed seed) and skips re-sampling, so the read is reproducible from the
+     record's stored provenance."""
++    # trigger: "scheduled" or "manual". Only scheduled forecasts count in the
++    # headline record: a re-run on the same window would score one move twice.
++
+     # 0) score any predictions whose horizon has passed (keeps calibration fresh)
+     try:
+         scoring.score_all()
+@@ -416,7 +420,9 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
+     # 3) LLM analysis with quality + calibration context
+     calib = None
+     try:
+-        calib = scoring.calibration_stats()
++        calib = scoring.calibration_stats(
++            horizon=scoring.horizon_bucket(hz.get("trading_minutes_ahead")),
++            symbol=symbol.upper())
+     except Exception:
+         pass
+     briefing = build_briefing(symbol, collected, feats, quality_report, calib, signal_notes)
+@@ -430,6 +436,13 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
+ 
+     report = llm.chat(SYSTEM_PROMPT, briefing, temperature=temperature, seed=seed)
+     parsed = parse_prediction(report)
++    # An unreadable answer used to store an empty forecast AND mark the slot
++    # covered, so nothing retried it: the slot was silently lost. Ask once more.
++    if not parsed or parsed.get("prob_up") is None:
++        again = llm.chat(SYSTEM_PROMPT, briefing, temperature=temperature, seed=seed)
++        reparsed = parse_prediction(again)
++        if reparsed:
++            report, parsed = again, reparsed
+ 
+     # 3z) conditional multi-sample: P(up) is a SAMPLED estimate. Re-read only
+     #     where a single noisy draw could flip the verdict category (near a
+@@ -463,11 +476,12 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
+ 
+     # 3a) self-healing: learned prob_up calibration (logit-space bias)
+     try:
+-        parsed = adaptive.apply_to_prediction(parsed, symbol.upper())
++        parsed = adaptive.apply_to_prediction(
++            parsed, symbol.upper(), hz.get("trading_minutes_ahead"))
+     except Exception:
+         pass
+ 
+-    # 3b) learned residual bias correction (needs >=5 scored samples in bucket)
++    # 3b) learned residual bias correction (needs MIN_LEARN_N scored samples)
+     bias_info = None
+     try:
+         bc = scoring.bias_correction(symbol.upper(), hz.get("trading_minutes_ahead"))
+@@ -489,6 +503,7 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
+     record = {
+         "symbol": symbol.upper(),
+         "horizon_input": horizon,
++        "trigger": trigger,
+         "horizon": hz,
+         # Naive, but NEW YORK wall clock. Every consumer of created_at assumes
+         # that: app.py, session.py and scoring.py each do
+@@ -517,7 +532,8 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
+         # real near-ATM bid/ask slice (None when the chain fetch failed —
+         # the model-premium path must survive its absence)
+         "chain_slice": collected.get("chain_slice"),
+-        "adaptive": {"applied": adapt_notes, "state": adaptive.summary(symbol.upper())},
++        "adaptive": {"applied": adapt_notes, "state": adaptive.summary(
++            symbol.upper(), hz.get("trading_minutes_ahead"))},
+         "calibration_at_analysis": calib,
+         "report_markdown": report,
+         "model": llm.detect_model(),
+@@ -544,6 +560,18 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
+     except Exception:
+         pass
+ 
++    # 3c-bis) one direction, from the final probability. Nothing after this
++    #     line may change prob_up, the point or the direction.
++    try:
++        from . import settings as settings_mod
++        ps = settings_mod.load()["predict"]
++        up_min, down_max = ps["direction_up_min"], ps["direction_down_max"]
++    except Exception:
++        up_min, down_max = 0.55, 0.45
++    record["validation_flags"] = (record.get("validation_flags") or []) + \
++        validate.resolve_direction(record.get("prediction"), feats.get("spot"),
++                                   up_min, down_max)
++
+     # options verdict (CALL/PUT/SKIP) — stored on the record, drives the
+     # Telegram verdict line and the paper-trading loop. Position-aware: the
+     # verdict respects the symbol's open position (hold duplicates, flip guard).
+diff --git a/src/predict/app.py b/src/predict/app.py
+index a136649..1623885 100644
+--- a/src/predict/app.py
++++ b/src/predict/app.py
+@@ -618,6 +618,11 @@ def api_settings_patch(req: SettingsPatch):
+ def api_telegram_test(req: TelegramTestRequest):
+     """Send a probe message (default chat unless chat_id given)."""
+     from . import settings as settings_mod, telegram
++    if not settings_mod.tg_enabled():
++        return JSONResponse({"error": "Telegram is turned off"
++                             + (" on this machine (TELEGRAM_ENABLED=false)"
++                                if settings_mod.tg_locked_off() else "")},
++                            status_code=409)
+     chat = (req.chat_id or "").strip() or settings_mod.tg_default_chat()
+     if not chat:
+         return JSONResponse({"error": "no default chat configured — set one first"},
+@@ -710,6 +715,23 @@ def api_ticket(symbol: str):
+         return _fail("GET /api/ticket", e)
+ 
+ 
++@app.get("/api/card")
++def api_card(symbol: str = "^XSP", view: str = "day"):
++    """The beginner card: one verdict for one timeframe."""
++    try:
++        from . import card
++        return card.build(symbol.strip().upper(), view)
++    except Exception as e:
++        return _fail("GET /api/card", e)
++
++
++@app.get("/api/record")
++def api_record(symbol: str | None = None):
++    """Accuracy per horizon, never pooled."""
++    from . import scoring
++    return {"rows": scoring.horizon_record(symbol.strip().upper() if symbol else None)}
++
++
+ @app.get("/api/analysis")
+ def api_analysis(symbol: str):
+     """What the market is charging, and whether the app can claim an edge on
+@@ -827,6 +849,7 @@ def api_system():
+         "watchlist_count": len(watchlist_mod.load()),
+         "telegram": {
+             "enabled": settings_mod.tg_enabled(),
++            "locked_off": settings_mod.tg_locked_off(),
+             "token_set": bool(settings_mod.tg_token()),
+             "default_chat": settings_mod.tg_default_chat(),
+             "dm_chat": settings_mod.tg_dm_chat(),
+@@ -1061,7 +1084,10 @@ def main():
+     # 0.0.0.0 so other machines on the LAN can reach the UI (was 127.0.0.1)
+     import os
+     host = os.environ.get("PREDICT_HOST", "0.0.0.0")
+-    uvicorn.run(app, host=host, port=8777)
++    # PREDICT_LISTEN_PORT is for running without Docker (run.sh sets it). In the
++    # container the app stays on 8777 and compose maps PREDICT_PORT to it.
++    uvicorn.run(app, host=host,
++                port=int(os.environ.get("PREDICT_LISTEN_PORT", "8777")))
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/src/predict/autorefresh.py b/src/predict/autorefresh.py
+index 8fc8df6..f015a61 100644
+--- a/src/predict/autorefresh.py
++++ b/src/predict/autorefresh.py
+@@ -185,7 +185,7 @@ def run_day_call(now_et: datetime | None = None, source: str = "auto",
+         try:
+             if not claim_slot(symbol, key):
+                 continue                      # already made today
+-            rec = analyze.analyze(symbol, "close")
++            rec = analyze.analyze(symbol, "close", trigger="scheduled")
+             p = rec.get("prediction") or {}
+             sig = rec.get("options_signal") or {}
+             out.append(
+@@ -239,7 +239,7 @@ def run_due(now_et: datetime | None = None, source: str = "auto") -> list[str]:
+                 continue  # the other scheduler (or a manual click) covered it
+             if not claim_slot(symbol, key):
+                 continue  # claimed moments ago by the other scheduler
+-            rec = analyze.analyze(symbol, horizon)
++            rec = analyze.analyze(symbol, horizon, trigger="scheduled")
+             p = rec.get("prediction") or {}
+             sig = rec.get("options_signal") or {}
+             out.append(
+diff --git a/src/predict/card.py b/src/predict/card.py
+new file mode 100644
+index 0000000..5100e7f
+--- /dev/null
++++ b/src/predict/card.py
+@@ -0,0 +1,196 @@
++"""The one card a beginner reads: a verdict, a reason, and the cost.
++
++One timeframe per card. Every line comes from the same functions that decide
++the trade, so the card cannot say something the rules do not."""
++from __future__ import annotations
++
++from datetime import datetime
++from zoneinfo import ZoneInfo
++
++from . import config
++
++ET = ZoneInfo("America/New_York")
++VIEWS = ("day", "30m")
++WHAT = {"day": "today's close", "30m": "the next 30 minutes"}
++
++
++# (text the rules use, what a beginner reads). First match wins.
++PLAIN = [
++    ("no day-horizon prediction", "There is no forecast for today's close yet. Press New forecast"),
++    ("coin flip", "The forecast is too close to 50/50"),
++    ("coin-flip", "The forecast is too close to 50/50"),
++    ("point opposite ways", "The forecast contradicts itself, so it gives no direction"),
++    ("cost floor", "The expected move is too small to cover the costs"),
++    ("the spread would eat it", "The expected move is too small to cover the costs"),
++    ("real-contract cost", "The option costs more than a typical move would pay back"),
++    ("does not pay for itself", "The option costs more than a typical move would pay back"),
++    ("news burst", "There is a burst of news, which makes options expensive"),
++    ("VIX1D", "Volatility is too high"),
++    ("closed slots went", "Today's price has been moving against the forecast"),
++    ("every slot call so far", "Today's short forecasts have all been wrong"),
++    ("no live chain", "There is no live option price"),
++    ("quote is one-sided", "There is no live option price"),
++    ("quote at the money", "There is no live option price"),
++    ("re-run the analysis", "The price has moved a lot since the forecast. Press New forecast"),
++    ("is already open from", "A paper trade is already open"),
++    ("lands in the horizon", "A major economic report is due, which can distort option prices"),
++]
++
++
++def plain(reasons: list) -> list:
++    out = []
++    for r in reasons:
++        s = next((b for a, b in PLAIN if a in r), r)
++        if s not in out:
++            out.append(s)
++    return out
++
++
++def _track(symbol: str, view: str) -> dict:
++    from . import scoring
++    want = "intraday" if view == "day" else "intraday_short"
++    row = next((r for r in scoring.horizon_record(symbol)
++                if r["horizon"] == want), None)
++    if not row or not row["n"]:
++        return {"label": "Not proven", "text": "Not proven (nothing graded yet)",
++                "proven": False}
++    txt = f"{row['label']} ({row['n']} forecasts, {row['days']} days"
++    if row["hit_rate"] is not None:
++        txt += (f"; direction right {row['hit_rate']:.0%} of {row['n_calls']}, "
++                f"likely between {row['hit_ci'][0]:.0%} and {row['hit_ci'][1]:.0%}")
++    return {**row, "text": txt + ")"}
++
++
++def _cost(chain, spot, side, commission) -> dict | None:
++    """What one contract costs now, from the live ask. None without one."""
++    from . import ticket
++    from .options import max_loss_usd
++    row = ticket._nearest_row(chain, spot, side)
++    if not row or not row.get("ask") or not row.get("bid"):
++        return None
++    ask, k = float(row["ask"]), float(row["strike"])
++    return {"side": side, "strike": k, "expiry": chain.get("expiry"),
++            "cost_usd": round(ask * 100, 2),
++            "max_loss_usd": max_loss_usd(ask, commission),
++            "break_even": round(k + ask if side == "CALL" else k - ask, 2)}
++
++
++def _slot_record(symbol: str, now: datetime) -> dict | None:
++    """The newest 30-minute forecast that has not expired."""
++    from . import scoring
++    for _c, _f, r in scoring.iter_records(symbol):
++        hz = r.get("horizon") or {}
++        try:
++            t = datetime.fromisoformat(hz["target_et"])
++        except Exception:
++            continue
++        if t < now:
++            return None
++        if scoring.horizon_bucket(hz.get("trading_minutes_ahead")) == "intraday_short":
++            return r
++    return None
++
++
++def build(symbol: str = "^XSP", view: str = "day",
++          now: datetime | None = None) -> dict:
++    from . import (data, features, options, quality, session, settings,
++                   ticket)
++    now = now or datetime.now(ET)
++    symbol = (symbol or "^XSP").upper()
++    view = view if view in VIEWS else "day"
++    st = settings.load()
++    cfg = st["options"]
++    mkt = session.market_status(now)
++
++    tk = ticket.build(symbol, now=now, cfg=cfg)
++    spot = tk.get("spot")
++    if spot is None:
++        spot = ticket._live_spot(symbol, None, now)[0]
++    age = tk.get("price_age_sec")
++    if age is None and mkt["state"] == "open":
++        age = quality.price_age_sec(symbol, now)
++    delayed = mkt["state"] == "open" and (
++        age is None or age > float(st["predict"]["price_max_age_sec"]))
++
++    out = {"symbol": symbol, "view": view, "about": WHAT[view],
++           "generated_at": now.isoformat(timespec="seconds"),
++           "price": spot, "price_age_sec": age, "price_delayed": delayed,
++           "market": mkt["label"], "range": None, "range_note": None,
++           "cost": None, "chance_up": None, "trigger": None,
++           "track": _track(symbol, view)}
++
++    prob, side, reasons = None, None, []
++    if view == "day":
++        d = tk.get("direction") or {}
++        prob = d.get("prob_up")
++        if tk.get("tradable"):
++            side = d.get("side")
++        reasons = [r for r in (d.get("reasons") or []) + tk["reasons"]
++                   if "nothing to" not in r and "price delayed" not in r]
++        try:
++            em = session.board(symbol, now).get("expected_move_to_close")
++        except Exception:
++            em = None
++        if em:
++            out["range"] = [em["lo"], em["hi"]]
++            out["range_note"] = "to the close; about 2 days in 3 stay inside"
++    else:
++        rec = _slot_record(symbol, now)
++        if rec:
++            p = rec.get("prediction") or {}
++            sig = rec.get("options_signal") or {}
++            prob = p.get("prob_up")
++            reasons = list(sig.get("reasons") or [])
++            reasons.append("30-minute calls are information only; "
++                           "only the day call is traded on paper")
++            out["range"] = p.get("range_85")
++            out["range_note"] = (f"by {rec['horizon']['target_et'][11:16]} ET; "
++                                 "meant to hold 85% of the time")
++            out["made_at"] = (rec.get("created_at") or "")[11:16]
++        else:
++            reasons = ["there is no current 30-minute forecast"]
++    out["chance_up"] = prob
++    reasons = plain(reasons)
++    left = config.session_close_min(now.date()) - (now.hour * 60 + now.minute)
++    too_late = (view == "day" and prob is None and mkt["state"] == "open"
++                and left < features.DAY_TICKET_MINUTES)
++    if too_late:
++        reasons = ["It is too late in the day for a new day forecast"]
++
++    if mkt["state"] != "open":
++        out["verdict"], out["reason"] = "CLOSED", mkt["detail"]
++    elif delayed:
++        out["verdict"] = "WAIT"
++        out["reason"] = "Price delayed: the newest price is too old to act on"
++    elif side:
++        out["verdict"] = f"PAPER {side}"
++        out["reason"] = f"{prob:.0%} chance of rising and every check passed"
++    else:
++        out["verdict"] = "WAIT"
++        out["reason"] = reasons[0] if reasons else "no check passed"
++        out["other_reasons"] = reasons[1:]
++
++    if too_late:
++        out["trigger"] = "Nothing today. The next day forecast is made at 09:45 ET"
++    elif view == "day" and mkt["state"] == "open":
++        hi, lo = cfg["call_min_prob"], cfg["put_max_prob"]
++        out["trigger"] = (
++            f"A new day forecast with the chance of rising at {hi:.0%} or more "
++            f"(CALL) or {lo:.0%} or less (PUT)"
++            + (f"; it is {prob:.0%} now" if prob is not None else "")
++            + ", with every cost and data check passing")
++
++    # what it would cost, on the side the forecast leans to
++    if mkt["state"] == "open" and not delayed and spot:
++        lean = side or ("PUT" if prob is not None and prob < 0.5 else "CALL")
++        try:
++            chain = data.fetch_chain_slice(symbol, spot)
++        except Exception:
++            chain = None
++        out["cost"] = _cost(chain, spot, lean, cfg.get("commission_rt_x100") or 0)
++    try:
++        s = options.stats()
++        out["paper"] = {k: s.get(k) for k in ("closed", "wins", "total_pnl_usd", "days")}
++    except Exception:
++        out["paper"] = None
++    return out
+diff --git a/src/predict/options.py b/src/predict/options.py
+index 08812f2..2c35dea 100644
+--- a/src/predict/options.py
++++ b/src/predict/options.py
+@@ -153,6 +153,68 @@ def _solve_iv(target: float, spot: float, strike: float, t_years: float,
+     return (lo + hi) / 2.0
+ 
+ 
++def session_minutes_to_expiry(expiry: str | None, now: datetime | None = None) -> float | None:
++    """Trading minutes from now to the expiry day's close."""
++    from . import features
++    now = now or datetime.now(ET)
++    try:
++        d = datetime.strptime(str(expiry), "%Y-%m-%d").date()
++    except ValueError:
++        return None
++    end = features._session_bounds(d)[1]
++    m = features._trading_minutes_between(now, end)
++    return m if m > 0 else None
++
++
++def market_iv(chain: dict | None, spot: float | None, strike, side: str,
++              now: datetime | None = None, minutes: float | None = None,
++              r: float = 0.0) -> dict | None:
++    """The vol the market is charging, on the same clock as the app's own vol:
++    TRADING minutes over 252 x 390. The chain's own IV column is not used; it
++    read 3.6% beside a price that works out to 6.6%.
++
++    When the call AND put are quoted at the strike, call - put + strike gives
++    the index level the option quotes themselves imply. Using it removes the
++    mismatch between a delayed chain and a live index price."""
++    if not chain or strike is None:
++        return None
++    asof = now
++    try:
++        asof = asof or datetime.fromisoformat(chain["fetched_at"]).astimezone(ET)
++    except Exception:
++        asof = datetime.now(ET)
++    mins = minutes if minutes is not None else session_minutes_to_expiry(
++        chain.get("expiry"), asof)
++    if not mins:
++        return None
++    mids = {}
++    for q in chain.get("rows") or []:
++        if abs(float(q.get("strike") or 0) - float(strike)) < 0.01 \
++                and q.get("bid") and q.get("ask"):
++            mids[q["side"]] = (float(q["bid"]) + float(q["ask"])) / 2.0
++    side = side.lower()
++    if side not in mids:
++        return None
++    level, basis = spot, "index price"
++    if "call" in mids and "put" in mids:
++        level, basis = mids["call"] - mids["put"] + float(strike), "option quotes"
++    if not level:
++        return None
++    iv = _solve_iv(mids[side], level, float(strike),
++                   mins / (MINUTES_PER_SESSION * SESSIONS_PER_YEAR), r, side)
++    if iv is None:
++        return None
++    return {"iv_pct": round(iv * 100, 2), "minutes": round(mins, 1),
++            "level": round(level, 2), "basis": basis}
++
++
++def max_loss_usd(ask, commission_cents: float, contracts: int = 1) -> float | None:
++    """The most a long option can lose: the ask, times 100, plus commission."""
++    if not ask:
++        return None
++    return round((float(ask) * 100.0 + float(commission_cents) / 100.0) * contracts, 2)
++
++
+ def _bsm_delta(side: str, spot: float, strike: float, t_years: float,
+                sigma_annual: float, r: float) -> float | None:
+     """BSM delta (signed: puts negative). None on inputs BSM cannot price."""
+@@ -409,6 +471,9 @@ def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
+     side = "call"
+ 
+     # 1) direction: prob band
++    if pred.get("direction_conflict"):
++        reasons.append("the probability and the price target point opposite "
++                       "ways — no direction")
+     if prob >= cfg["call_min_prob"]:
+         side = "call"
+     elif prob <= cfg["put_max_prob"]:
+@@ -634,7 +699,12 @@ def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
+         "chain": chain,                     # real bid/ask at the chosen strike
+         "bid_line": bid_line,                # renderer-ready limit instruction
+         "real_check": real_check,            # 1σ gain vs real-contract cost
++        # a MODEL value, for grading only. The money at risk is max_loss_usd,
++        # which exists only when there is a live ask.
+         "override_cost_x100": override_cost_x100,
++        "max_loss_usd": (max_loss_usd(chain["ask_x100"] / 100.0,
++                                      cfg.get("commission_rt_x100") or 0)
++                         if chain else None),
+         "budget": budget,                    # in-budget overlay (chain-gated)
+     }
+ 
+@@ -690,7 +760,11 @@ def verdict_line(rec: dict, with_header: bool = True) -> str:
+             out.append(f"gate ~ {_h(w)}")
+         oc = sig.get("override_cost_x100")
+         if oc:
+-            out.append(f"overriding the SKIP: ${oc}/ct at risk (model prem basis)")
++            ml = sig.get("max_loss_usd")
++            out.append(f"overriding the SKIP: max loss ${ml:.0f}/ct (live ask + commission)"
++                       if ml else
++                       f"overriding the SKIP: no live ask, so the cost is unknown "
++                       f"(model value ${oc}/ct)")
+         return "\n".join(out)
+     emoji = "📈" if sig["action"] == "CALL" else "📉"
+     # premium: REAL bid/ask from the chain slice when it reached the record
+@@ -860,11 +934,10 @@ def _entry_basis(sig: dict) -> tuple[float, str, dict | None]:
+     is kept alongside as `model_premium` for the tenor comparison.
+     """
+     ch = sig.get("chain")
+-    if ch and (ch.get("mid") or ch.get("mid_x100")):
+-        basis = ch.get("mid")
+-        if basis is None:                     # older record without the field
+-            basis = round(ch["mid_x100"] / 100.0, 4)
+-        return (float(basis), "chain", ch)
++    if ch and ch.get("ask_x100"):
++        # You buy at the ask. Booking the mid gave every paper trade half the
++        # spread for free.
++        return (round(ch["ask_x100"] / 100.0, 4), "chain", ch)
+     prem = sig.get("premium") or 0.0
+     return (prem, "model", None)
+ 
+@@ -894,10 +967,15 @@ def maybe_open(rec: dict, file_path=None) -> dict | None:
+             return None
+         sig = evaluate(rec, open_pos=_open_position(rec.get("symbol")))
+         if (not sig or sig["action"] == "SKIP" or sig.get("hold_since")
+-                or not (sig.get("premium") or (sig.get("chain") or {}).get("mid_x100"))):
+-            return None
++                or not (sig.get("chain") or {}).get("ask_x100")):
++            return None      # no live ask, no trade — not even on paper
+         key = (rec.get("symbol"), sig.get("target_et"), rec.get("created_at"))
+         basis, basis_src, ch = _entry_basis(sig)
++        # The spread is already paid by buying at the ask, so the only other
++        # cost is commission, as a percent of premium. The flat 20% allowance
++        # on top would charge the spread twice.
++        comm = float(_cfg().get("commission_rt_x100") or 0) / 10000.0
++        cost_pct = round(comm / basis * 100.0, 3) if basis else 0.0
+         made: list[dict] = []
+ 
+         def _append(state: dict) -> dict:
+@@ -916,7 +994,7 @@ def maybe_open(rec: dict, file_path=None) -> dict | None:
+                 "premium": basis,
+                 "premium_source": basis_src,
+                 "model_premium": sig.get("premium"),
+-                "cost_pct": sig["cost_pct"],
++                "cost_pct": cost_pct,
+                 "target_et": sig.get("target_et"),
+                 "created_at": rec.get("created_at"),
+                 "record": str(file_path) if file_path else None,
+@@ -1006,6 +1084,11 @@ def grade_open(now: datetime | None = None) -> list[dict]:
+             # the move on the side we bet, or nothing. abs(move) is only the
+             # payoff because `hit` has already discarded the wrong side.
+             settle = abs(move) if hit else 0.0
++            if pos.get("premium_source") == "chain" and pos.get("strike"):
++                # A real contract settles against its STRIKE, not against the
++                # index level at entry.
++                k_ = float(pos["strike"])
++                settle = max(actual - k_ if pos["side"] == "CALL" else k_ - actual, 0.0)
+             outlay = prem * (1 + (pos.get("cost_pct") or 0) / 100.0)
+             pnl = settle - outlay
+             pos.update({
+@@ -1134,7 +1217,9 @@ def check_exits(now: datetime | None = None) -> list[dict]:
+             # allowance grade_open charges once at hold-to-expiry.
+             c = (pos.get("cost_pct") or 0) / 200.0
+             outlay = prem * (1 + c)
+-            proceeds = mark * (1 - c)
++            ch_ = pos.get("chain") or {}
++            half = ((ch_.get("ask_x100") or 0) - (ch_.get("bid_x100") or 0)) / 200.0
++            proceeds = max(mark - half, 0.0) * (1 - c)   # sell at the bid
+             pnl = proceeds - outlay
+             pos.update({
+                 "status": "closed",
+@@ -1177,6 +1262,9 @@ def stats() -> dict:
+             "avg_ret_pct": round(sum(p["ret_pct"] for p in closed) / len(closed), 1)
+                            if closed else None,
+             "total_pnl": round(sum(p["pnl"] for p in closed), 2) if closed else None,
++            # dollars for one contract each, after spread and commission
++            "total_pnl_usd": round(sum(p["pnl"] for p in closed) * 100, 2) if closed else None,
++            "days": len({str(p.get("target_et"))[:10] for p in closed}),
+             "min_sample": 30,
+             "note": "edge net of costs — real money only after n>=30 with "
+                     "avg_ret_pct > 0",
+diff --git a/src/predict/quality.py b/src/predict/quality.py
+index 601dba2..4ec01b1 100644
+--- a/src/predict/quality.py
++++ b/src/predict/quality.py
+@@ -317,3 +317,18 @@ def full_quality_report(symbol: str) -> dict:
+         report["bridged_now_price"] = price
+         report["bridge_method"] = method
+     return report
++
++
++def price_age_sec(symbol: str, now: datetime | None = None) -> float | None:
++    """Age of the freshest price in use, native or bridged.
++
++    A 1-minute bar is stamped with its START, and its close is up to a minute
++    newer, so the age counts from the bar's end."""
++    now = now or datetime.now(ET)
++    try:
++        h, _src = effective_bars(symbol)
++        if h is None or h.empty:
++            return None
++        return round(max((now - h.index[-1]).total_seconds() - 60.0, 0.0), 1)
++    except Exception:
++        return None
+diff --git a/src/predict/scoring.py b/src/predict/scoring.py
+index d32443d..206f907 100644
+--- a/src/predict/scoring.py
++++ b/src/predict/scoring.py
+@@ -214,6 +214,43 @@ def _lean_delta(rec: dict, sig: dict) -> tuple[float, str]:
+ 
+ # ---------------------------------------------------------------- scoring
+ 
++# Nothing learned from grades is applied before this many. Same number as the
++# controller's, imported rather than retyped.
++from .adaptive import MIN_APPLY_N as MIN_LEARN_N  # noqa: E402
++
++
++def target_was_open(target) -> bool:
++    """Did the exchange have a tape at this target time?
++
++    2026-12-25 was graded: the forecast was stored while the calendar lacked
++    that holiday, and the grader then found the nearest earlier bar and called
++    it the answer. The close itself counts as open; 14:00 on a 13:00 half day
++    does not."""
++    try:
++        t = datetime.fromisoformat(target) if isinstance(target, str) else target
++        t = t.replace(tzinfo=ET) if t.tzinfo is None else t.astimezone(ET)
++    except Exception:
++        return False
++    if not config.is_trading_day(t.date()):
++        return False
++    m = t.hour * 60 + t.minute
++    return config.MARKET_OPEN_MIN <= m <= config.session_close_min(t.date())
++
++
++def horizon_bucket(tmin) -> str:
++    """30-minute, day and longer forecasts are never scored together."""
++    if tmin is None:
++        return "other"
++    t = float(tmin)
++    return ("intraday_short" if t <= 60 else "intraday" if t <= 390
++            else "weekly" if t <= 390 * 5 else "longer")
++
++
++HORIZON_NAMES = {"intraday_short": "30-minute", "intraday": "Day (close)",
++                 "weekly": "Up to 1 week", "longer": "Over 1 week",
++                 "other": "Unknown"}
++
++
+ def verdict_fields(prob_up, spot, actual) -> dict:
+     """The verdict the CALL/PUT gate WOULD have issued, graded on the outcome.
+ 
+@@ -284,6 +321,8 @@ def score_record(rec: dict) -> dict | None:
+     now = datetime.now(ET)
+     if now < target:
+         return None  # not due yet
++    if not target_was_open(target):
++        return {"error": "excluded — the market was closed at the target time"}
+ 
+     pred = rec.get("prediction") or {}
+     spot = (rec.get("snapshot_at_analysis") or {}).get("spot")
+@@ -303,6 +342,8 @@ def score_record(rec: dict) -> dict | None:
+         "actual_method": method,
+         "spot_at_analysis": spot,
+         "scored_at": now.isoformat(timespec="seconds"),
++        "trigger": rec.get("trigger"),
++        "prob_up": pred.get("prob_up"),
+     }
+ 
+     pp = pred.get("point_prediction")
+@@ -361,7 +402,8 @@ def score_record(rec: dict) -> dict | None:
+             pts * delta * 100 - prem * (1 + sig.get("cost_pct", 20.0) / 100.0))
+ 
+     direction = pred.get("direction")
+-    if direction and spot:
++    # "none" is an abstention: neither right nor wrong
++    if direction and direction != "none" and spot:
+         move_pct = (actual / spot - 1.0) * 100.0
+         # deadband: a sub-±0.05% tape is FLAT, not a direction. Stored on the
+         # entry so the message can explain a dir ✗ on a 2-cent move as a
+@@ -491,6 +533,10 @@ def score_all() -> list[dict]:
+             vf = verdict_fields((rec.get("prediction") or {}).get("prob_up"),
+                                 entry.get("spot_at_analysis"),
+                                 entry.get("actual"))
++            # derived copies for the per-horizon record; the forecast itself
++            # is never edited
++            vf["prob_up"] = (rec.get("prediction") or {}).get("prob_up")
++            vf["trigger"] = rec.get("trigger")
+             missing = {k: v for k, v in vf.items() if k not in entry}
+             if missing:
+                 entry.update(missing)
+@@ -535,11 +581,12 @@ def score_all() -> list[dict]:
+                     s["self_healing"] = adaptive.update(s)
+                 except Exception:
+                     s["self_healing"] = {}
++                counted_before = "duplicate" in (s["self_healing"] or {})
+                 # α auto-tuner: same exactness rule — paired Briers from
+                 # stabilized predictions steer the stabilizer's trust param
+                 try:
+                     from . import tuning
+-                    tchg = tuning.update_from_score(s)
++                    tchg = {} if counted_before else tuning.update_from_score(s)
+                     if tchg:
+                         s["alpha_tuning"] = tchg
+                 except Exception:
+@@ -550,13 +597,18 @@ def score_all() -> list[dict]:
+             results.append(s)
+     if results or backfilled:
+         _persist_scorecard(existing)
++    try:
++        adaptive.roll_daily()      # one capped step a day, after the close
++    except Exception:
++        pass
+     return results
+ 
+ 
+ # Fields a backfill may add to an entry that is already on disk. Filled in only
+ # when missing, so a field another pass landed is never rewritten.
+ _BACKFILL_FIELDS = ("self_healing", "verdict", "verdict_thresholds",
+-                    "verdict_hit", "verdict_move_pct", "pre_reset")
++                    "verdict_hit", "verdict_move_pct", "pre_reset",
++                    "prob_up", "trigger")
+ 
+ 
+ def _persist_scorecard(mine: list) -> None:
+@@ -625,8 +677,121 @@ def load_scorecard() -> list:
+ 
+ # ---------------------------------------------------------------- calibration stats
+ 
+-def calibration_stats(min_samples: int = 3) -> dict:
+-    """Rolling accuracy stats + suggested corrections for the prompt."""
++def valid_entries(symbol: str | None = None, horizon: str | None = None) -> list:
++    """Grades that may be counted: exact price, market open at the target."""
++    return [e for e in load_scorecard()
++            if "error" not in e
++            and "approximate" not in (e.get("actual_method") or "")
++            and (not e.get("target_et") or target_was_open(e["target_et"]))
++            and (symbol is None or e.get("symbol") == symbol)
++            and (horizon is None
++                 or horizon_bucket(e.get("horizon_tmin")) == horizon)]
++
++
++def headline(entries: list) -> list:
++    """One forecast per window. 13:35 and 13:45 describe the same move, so
++    counting both counts one outcome twice. Manual runs never count. Records
++    from before `trigger` existed: the first in the window stands."""
++    out, seen = [], set()
++    for e in sorted(entries, key=lambda e: str(e.get("created_at") or "")):
++        if e.get("trigger") == "manual":
++            continue
++        c = e.get("created_at")
++        if c:
++            b = horizon_bucket(e.get("horizon_tmin"))
++            try:
++                t = datetime.fromisoformat(c)
++                win = (f"{t:%Y%m%d%H}{t.minute // 30}" if b == "intraday_short"
++                       else str(e.get("target_et"))[:10])
++            except ValueError:
++                win = c
++            k = (e.get("symbol"), b, win)
++            if k in seen:
++                continue
++            seen.add(k)
++        out.append(e)
++    return out
++
++
++def wilson(hits: int, n: int, z: float = 1.96) -> list | None:
++    """95% interval for a hit rate; stays inside 0-1 on small samples."""
++    if not n:
++        return None
++    p, d = hits / n, 1 + z * z / n
++    mid = (p + z * z / (2 * n)) / d
++    half = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / d
++    return [round(max(mid - half, 0.0), 3), round(min(mid + half, 1.0), 3)]
++
++
++def _dir_cfg() -> tuple[float, float]:
++    try:
++        from . import settings
++        ps = settings.load()["predict"]
++        return float(ps["direction_up_min"]), float(ps["direction_down_max"])
++    except Exception:
++        return 0.55, 0.45
++
++
++def direction_call(e: dict, cfg: tuple | None = None) -> bool | None:
++    """Was the direction right? None = no call was made, or no move happened.
++
++    Every entry is judged by the app's one rule on its stored P(up), against
++    the raw sign of the move. The old test required a move over 0.05%, which
++    scores a pure coin flip well under 50% and made 50% the wrong yardstick."""
++    p, spot, actual = e.get("prob_up"), e.get("spot_at_analysis"), e.get("actual")
++    if p is None or not spot or actual is None:
++        return None
++    up, down = cfg or _dir_cfg()
++    if down < float(p) < up or actual == spot:
++        return None
++    return (float(p) >= up) == (float(actual) > float(spot))
++
++
++PROVEN_MIN_N, PROVEN_MIN_DAYS = 100, 20
++
++
++def horizon_record(symbol: str | None = None) -> list[dict]:
++    """The accuracy record, one row per horizon, never pooled."""
++    cfg, rows = _dir_cfg(), []
++    for b, name in HORIZON_NAMES.items():
++        raw = valid_entries(symbol, b)
++        ents = headline(raw)
++        if not ents:
++            continue
++        calls = [c for c in (direction_call(e, cfg) for e in ents) if c is not None]
++        band = [e["in_85"] for e in ents if "in_85" in e]
++        err = [(abs(e["point_error_pct"]), abs(e["naive_error_pct"])) for e in ents
++               if "point_error_pct" in e and "naive_error_pct" in e]
++        naive = sum(n for _, n in err)
++        br = [(float(e["prob_up"]) - (e["actual"] > e["spot_at_analysis"])) ** 2
++              for e in ents if e.get("prob_up") is not None
++              and e.get("actual") is not None and e.get("spot_at_analysis")]
++        days = len({(e.get("target_et") or "")[:10] for e in ents})
++        ci = wilson(sum(calls), len(calls))
++        skill = round(1 - sum(m for m, _ in err) / naive, 3) if naive else None
++        proven = bool(ci and ci[0] > 0.5 and (skill or 0) > 0
++                      and len(calls) >= PROVEN_MIN_N and days >= PROVEN_MIN_DAYS)
++        rows.append({
++            "horizon": b, "name": name, "n": len(ents), "days": days,
++            "left_out": len(raw) - len(ents),
++            "n_calls": len(calls),
++            "hit_rate": round(sum(calls) / len(calls), 3) if calls else None,
++            "hit_ci": ci,
++            "band85": round(sum(band) / len(band), 3) if band else None,
++            "n_band": len(band), "skill_vs_no_change": skill,
++            "brier": round(sum(br) / len(br), 3) if br else None,
++            "n_brier": len(br), "proven": proven,
++            "label": "Beats a coin flip so far" if proven else "Not proven",
++        })
++    return rows
++
++
++def calibration_stats(min_samples: int = 3, horizon: str | None = None,
++                      symbol: str | None = None) -> dict:
++    """Rolling accuracy stats + suggested corrections for the prompt.
++
++    Pass `horizon` whenever a forecast will read the result: pooled rates mix
++    different questions."""
+     # Approximate grades are excluded here for the SAME reason score_all
+     # keeps them out of the adaptive controller: actual_price_at's last-resort
+     # fallback returns today's close however far the target has rolled over,
+@@ -634,9 +799,7 @@ def calibration_stats(min_samples: int = 3) -> dict:
+     # from a different day. Those used to flow into MAE / Brier / direction
+     # accuracy — and calibration_stats() is injected into the LLM prompt, so
+     # bogus grades were shaping the next prediction.
+-    entries = [e for e in load_scorecard()
+-               if "error" not in e
+-               and "approximate" not in (e.get("actual_method") or "")]
++    entries = headline(valid_entries(symbol, horizon))
+     if len(entries) < min_samples:
+         return {"n": len(entries), "note": f"insufficient scored samples (<{min_samples})"}
+ 
+@@ -650,7 +813,7 @@ def calibration_stats(min_samples: int = 3) -> dict:
+     naive_mae = round(sum(naive_errs) / len(naive_errs), 3) if naive_errs else None
+     # skill vs naive baseline: >0 means we beat "predict spot"; this is THE trust meter
+     skill = round(1 - mae / naive_mae, 3) if (mae is not None and naive_mae) else None
+-    dir_hit, n_dir = rate("direction_hit")
++    dir_hit, n_dir = _dir_rate(entries)
+     in85, n85 = rate("in_85")
+     in_max, n_max = rate("in_max")
+     point_hit, n_ph = rate("point_hit")
+@@ -777,7 +940,10 @@ def _trend(entries: list[dict]) -> dict:
+ 
+         errs = [abs(e["point_error_pct"]) for e in ws if "point_error_pct" in e]
+         brs = [e["brier"] for e in ws if "brier" in e]
+-        return {"n": len(ws), "dir": rate("direction_hit"), "band": rate("in_85"),
++        d, nd = _dir_rate(ws)
++        # sample sizes travel with the rates: direction skips abstentions,
++        # Brier does not, so the two describe different forecasts
++        return {"n": len(ws), "dir": d, "n_dir": nd, "n_brier": len(brs), "band": rate("in_85"),
+                 "brier": round(sum(brs) / len(brs), 3) if brs else None,
+                 "mae": round(sum(errs) / len(errs), 3) if errs else None}
+ 
+@@ -794,6 +960,16 @@ def _trend(entries: list[dict]) -> dict:
+     return t
+ 
+ 
++def _dir_rate(entries: list) -> tuple[float | None, int]:
++    """Direction hit rate by the one rule. Entries graded before P(up) was
++    stored on the grade keep the hit they were given."""
++    cfg = _dir_cfg()
++    v = [c for c in ((direction_call(e, cfg) if e.get("prob_up") is not None
++                      else e.get("direction_hit")) for e in entries)
++         if c is not None]
++    return (round(sum(v) / len(v), 3), len(v)) if v else (None, 0)
++
++
+ # ---------------------------------------------------------------- residual bias correction
+ 
+ def bias_correction(symbol: str, horizon_tmin: float | None) -> tuple[float, int] | None:
+@@ -803,24 +979,11 @@ def bias_correction(symbol: str, horizon_tmin: float | None) -> tuple[float, int
+     A positive residual means we historically OVER-predict; the caller subtracts it.
+     Horizon buckets keep the estimate stable: <=60min, <=1day, <=1week, longer.
+     """
+-    def bucket(t):
+-        if t is None:
+-            return "other"
+-        if t <= 60:
+-            return "intraday_short"
+-        if t <= 390:
+-            return "intraday"
+-        if t <= 390 * 5:
+-            return "weekly"
+-        return "longer"
+-
+-    b = bucket(horizon_tmin)
++    b = horizon_bucket(horizon_tmin)
+     residuals = [
+-        e["residual_pct"] for e in load_scorecard()
+-        if e.get("symbol") == symbol
+-        and "residual_pct" in e
+-        and bucket(e.get("horizon_tmin")) == b
++        e["residual_pct"] for e in headline(valid_entries(symbol, b))
++        if "residual_pct" in e
+     ]
+-    if len(residuals) < 5:
++    if len(residuals) < MIN_LEARN_N:
+         return None
+     return round(sum(residuals) / len(residuals), 4), len(residuals)
+diff --git a/src/predict/session.py b/src/predict/session.py
+index da5b761..7aaa6e5 100644
+--- a/src/predict/session.py
++++ b/src/predict/session.py
+@@ -233,6 +233,7 @@ def _slot_predictions(symbol: str, slots: list[dict]) -> dict[str, dict]:
+     is within ~35 min (the intraday cron's shape). Close-target records
+     are NOT slot opinions — they're skipped."""
+     by_slot: dict[str, dict] = {}
++    sched: set = set()
+     for rec in _today_records(symbol):
+         try:
+             created = datetime.fromisoformat(rec.get("created_at") or "")
+@@ -251,7 +252,22 @@ def _slot_predictions(symbol: str, slots: list[dict]) -> dict[str, dict]:
+                     os_ = rec.get("options_signal") or {}
+                     snap = rec.get("snapshot_at_analysis") or {}
+                     pt, spot = p.get("point_prediction"), snap.get("spot")
++                    # The slot keeps the forecast it was issued: the scheduled
++                    # one, else the first. A later re-run used to replace it.
++                    is_sched = rec.get("trigger") == "scheduled"
++                    if p.get("prob_up") is None:
++                        by_slot.setdefault(s["start"], {"failed": True})
++                        break
++                    have = by_slot.get(s["start"])
++                    if have and not have.get("failed") and (
++                            s["start"] in sched or not is_sched):
++                        break
++                    if is_sched:
++                        sched.add(s["start"])
+                     by_slot[s["start"]] = {
++                        "spot": spot,
++                        "sigma_pct": snap.get("sigma_pct"),
++                        "range_85": p.get("range_85"),
+                         "created_at": ct,
+                         "target": target.strftime("%H:%M"),
+                         "direction": p.get("direction"),
+@@ -314,6 +330,11 @@ def _plan_inputs(symbol: str) -> dict:
+     return pi
+ 
+ 
++def _direction_cfg() -> tuple[float, float]:
++    from . import scoring
++    return scoring._dir_cfg()
++
++
+ def plan_row(slot: dict, lv: dict, pi: dict, now_et: datetime,
+              annual: float | None) -> dict:
+     """A CONDITIONAL plan for a slot that hasn't opened yet.
+@@ -374,6 +395,14 @@ def plan_row(slot: dict, lv: dict, pi: dict, now_et: datetime,
+                 row["usd_drift"] = round(drift * CONTRACT_MULT)
+                 z = drift_to_end / (anchor * sig / 100.0)
+                 row["p_up_if_persists"] = round(_norm_cdf(z), 3)
++                # An up arrow beside "P(up) 47%" and a target below spot is
++                # two answers. The arrow stays only when both agree.
++                up_min, down_max = _direction_cfg()
++                pu = row["p_up_if_persists"]
++                drift_dir = ("up" if pu >= up_min else
++                             "down" if pu <= down_max else None)
++                if row["lean"] != drift_dir:
++                    row["structure"], row["lean"] = row["lean"], None
+         except Exception:
+             pass
+     return row
+@@ -461,7 +490,7 @@ def grade_slot(pred: dict | None, status: str, actual_dir: str | None) -> None:
+     if not pred or status != "done" or not actual_dir:
+         return
+     pred["hit"] = (pred["direction"] == actual_dir
+-                   if pred.get("direction") else None)
++                   if pred.get("direction") in ("up", "down") else None)
+ 
+ 
+ def board(symbol: str, now_et: datetime | None = None) -> dict:
+@@ -481,7 +510,7 @@ def board(symbol: str, now_et: datetime | None = None) -> dict:
+     # corrected number (otherwise the board and the verdicts disagree)
+     try:
+         from . import adaptive
+-        _ad = adaptive.summary(symbol)
++        _ad = adaptive.summary(symbol, SLOT_MINUTES)
+         _ss = _ad.get("sigma_scale_applied") or 1.0
+         if annual is not None and abs(_ss - 1.0) > 1e-6:
+             annual = round(annual * _ss, 2)
+@@ -515,17 +544,39 @@ def board(symbol: str, now_et: datetime | None = None) -> dict:
+             s["sigma_pct"] = round(sp, 3)
+             if anchor:
+                 s["sigma_pts"] = round(anchor * sp / 100, 2)
+-        if anchor and s.get("sigma_pts"):
++        pred = pred_by_slot.get(s["start"])
++        failed = bool(pred and pred.get("failed"))
++        if failed:
++            pred = None
++        st = moves.get(s["start"]) or {}
++        s["status"] = st.get("status", "upcoming")
++        if s["status"] == "upcoming" and s["end_et"] <= now_et.isoformat():
++            s["status"] = "done"          # no bars, but the slot is over
++        frozen = pred and pred.get("spot") and pred.get("sigma_pct")
++        if frozen:
++            # What was forecast, as it was forecast. Every row used to be
++            # rebuilt around the live price, so 09:30's range moved all day.
++            pts = pred["spot"] * pred["sigma_pct"] / 100.0
++            s["sigma_pct"], s["sigma_pts"] = pred["sigma_pct"], round(pts, 2)
++            s["band"] = [round(pred["spot"] - pts, 2), round(pred["spot"] + pts, 2)]
++            s["usd_band"] = round(pts * CONTRACT_MULT)
++            s["band_source"] = "issued"
++        elif s["status"] == "done":
++            for k in ("sigma_pct", "sigma_pts"):
++                s.pop(k, None)
++            s["band"], s["band_source"] = None, "not recorded"
++        elif anchor and s.get("sigma_pts"):
++            s["band_source"] = "live estimate"
+             # concrete 1σ band + gross $/contract (100× pts) — the numbers a
+             # small account sizes by, unique per slot via the U-weighted ladder
+             s["band"] = [round(anchor - s["sigma_pts"], 2),
+                          round(anchor + s["sigma_pts"], 2)]
+             s["usd_band"] = round(s["sigma_pts"] * CONTRACT_MULT)
+-        st = moves.get(s["start"]) or {}
+-        s["status"] = st.get("status", "upcoming")
++        if s["status"] == "done" and not pred:
++            s["missed"] = ("the model's answer could not be read" if failed
++                           else "no forecast was made")
+         s["actual_pts"] = st.get("actual_pts")
+         s["actual_dir"] = st.get("actual_dir")
+-        pred = pred_by_slot.get(s["start"])
+         grade_slot(pred, s["status"], s["actual_dir"])
+         s["prediction"] = pred
+ 
+@@ -561,6 +612,7 @@ def board(symbol: str, now_et: datetime | None = None) -> dict:
+         "slots": slots,
+         "score": {"slots_done": n_done, "of": len(slots),
+                   "calls": len(hits),
++                  "missed": sum(1 for s in slots if s.get("missed")),
+                   "hits": sum(1 for s in hits if s["prediction"]["hit"])},
+     }
+ 
+diff --git a/src/predict/settings.py b/src/predict/settings.py
+index fb79127..ed8c39c 100644
+--- a/src/predict/settings.py
++++ b/src/predict/settings.py
+@@ -40,6 +40,12 @@ DEFAULTS = {
+         # default comes from .env ACCOUNT_SIZE, re-read on every load() — see
+         # _defaults(), because a literal here would freeze it at import.
+         "account_size": config.ACCOUNT_SIZE,
++        # One direction rule for the whole app (validate.resolve_direction).
++        # Cautious starting values, not fitted ones.
++        "direction_up_min": 0.55,
++        "direction_down_max": 0.45,
++        # A trade is never shown on a price older than this.
++        "price_max_age_sec": 60.0,
+     },
+     "server": {
+         # Shared secret for the HTTP API. Empty (the default) means no auth:
+@@ -101,7 +107,9 @@ DEFAULTS = {
+ WRITABLE = {
+     "telegram": {"enabled": bool, "bot_token": str,
+                  "default_chat_id": str, "dm_chat_id": str},
+-    "predict": {"default_horizon": str, "account_size": float},
++    "predict": {"default_horizon": str, "account_size": float,
++                "direction_up_min": float, "direction_down_max": float,
++                "price_max_age_sec": float},
+     "server": {"api_token": str},
+     "options": {"enabled": bool, "call_min_prob": float, "put_max_prob": float,
+                 "flip_margin": float,
+@@ -234,6 +242,8 @@ def public_view() -> dict:
+     tok = st["telegram"]["bot_token"] or config.TELEGRAM_BOT_TOKEN
+     st["telegram"]["bot_token"] = ""  # write-only via the API
+     st["telegram"]["token_set"] = bool(tok)
++    st["telegram"]["locked_off"] = tg_locked_off()
++    st["telegram"]["active"] = tg_enabled()
+     st["telegram"]["token_mask"] = ("…" + tok[-4:]) if len(tok) > 4 else ""
+     # Same treatment for the API token: an endpoint that handed it back would
+     # hand the key to whoever asked, which is the one thing it is guarding.
+@@ -257,8 +267,18 @@ def public_view() -> dict:
+ # ---------------------------------------------------------------- resolution helpers
+ # (settings.json override -> .env; call these instead of touching config directly)
+ 
++_OFF = ("0", "false", "no", "off")
++
++
++def tg_locked_off() -> bool:
++    """TELEGRAM_ENABLED=false in the environment turns Telegram off for this
++    MACHINE and beats settings.json, so a settings file copied from another
++    host, or a click in the UI, cannot start calls to a blocked service."""
++    return os.environ.get("TELEGRAM_ENABLED", "").strip().lower() in _OFF
++
++
+ def tg_enabled() -> bool:
+-    return load()["telegram"]["enabled"]
++    return not tg_locked_off() and load()["telegram"]["enabled"]
+ 
+ 
+ def tg_token() -> str:
+diff --git a/src/predict/static/index.html b/src/predict/static/index.html
+index 0bbb223..41b7bbe 100644
+--- a/src/predict/static/index.html
++++ b/src/predict/static/index.html
+@@ -214,7 +214,9 @@
+   .decision tr:last-child td { border-bottom: none; }
+   .decision td.k { color: var(--faint); width: 110px; white-space: nowrap; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; padding-top: 6px; }
+   .decision .hint { color: var(--muted); }
+-  .sboard { padding: 13px 16px; }
++  .sboard { padding: 13px 16px; overflow-x: auto; }
++  .tab-panel { overflow-x: auto; }
++  .grid > *, .stack > * { min-width: 0; }
+   .sboard .hd { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
+   .sboard .hd .t { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--faint); }
+   .sboard .hd .score { margin-left: auto; font-size: 12px; font-weight: 700; }
+@@ -461,6 +463,27 @@
+     font-size: 10.5px; }
+   .ticket-open .same { color: var(--amber); }
+   .ticket-open .flip { color: var(--red); }
++  .bcard { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
++    padding: 18px 20px 20px; margin-bottom: 14px; max-width: 760px; }
++  .bc-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
++  .bc-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
++  .bc-tabs button { background: transparent; color: var(--muted); border: 1px solid var(--border);
++    border-radius: 8px; padding: 7px 12px; font: inherit; font-size: 13.5px; cursor: pointer; }
++  .bc-tabs button.active { color: var(--text); border-color: var(--accent); }
++  .bc-verdict { font-size: 34px; font-weight: 750; letter-spacing: -.02em; margin-top: 16px; line-height: 1.15; }
++  .bc-verdict.wait { color: var(--amber); } .bc-verdict.closed { color: var(--muted); }
++  .bc-verdict.call { color: var(--green); } .bc-verdict.put { color: var(--red); }
++  .bc-reason { font-size: 15.5px; margin-top: 4px; max-width: 62ch; }
++  .bc-rows { display: grid; grid-template-columns: minmax(130px, max-content) 1fr; gap: 9px 18px;
++    margin-top: 18px; font-size: 14.5px; }
++  .bc-rows dt { color: var(--muted); } .bc-rows dd { margin: 0; overflow-wrap: anywhere; }
++  .bc-rows small { color: var(--muted); font-size: 12.5px; }
++  .all-details > summary { cursor: pointer; padding: 10px 2px; color: var(--muted); font-weight: 600; margin-bottom: 8px; }
++  .rec { width: 100%; border-collapse: collapse; font-size: 13px; }
++  .rec th, .rec td { text-align: left; padding: 6px 12px 6px 0; vertical-align: top; }
++  .rec th { color: var(--muted); font-weight: 600; }
++  @media (max-width: 520px) { .bc-rows { grid-template-columns: 1fr; gap: 2px; }
++    .bc-rows dd { margin-bottom: 9px; } }
+ </style>
+ </head>
+ <body>
+@@ -486,6 +509,32 @@
+ 
+ <div class="container">
+ 
++  <!-- Shown only when the server rejects a call for want of a token. Hidden
++       by default; noteUnauthorized() reveals it. -->
++  <div class="authbar" id="authbar" hidden>
++    <b>This server has an API token set and this page is not sending it.</b>
++    <span>Every panel below will stay empty until you enter it.</span>
++    <input type="password" id="auth-tok" placeholder="API token"
++           onchange="setApiToken(this.value); location.reload();"
++           style="max-width:220px">
++  </div>
++
++  <div class="status" id="status" style="margin-bottom:12px"></div>
++
++  <!-- One verdict, one timeframe. Rendered by renderCard() from /api/card. -->
++  <section class="bcard" id="bcard" aria-live="polite">
++    <div class="bc-top">
++      <div class="bc-tabs" role="group" aria-label="Timeframe">
++        <button data-v="day" class="active" aria-pressed="true">Today's close</button>
++        <button data-v="30m" aria-pressed="false">Next 30 minutes</button>
++      </div>
++      <button class="go" id="bc-run">New forecast</button>
++    </div>
++    <div id="bc-body"><div class="empty-hint">Loading…</div></div>
++  </section>
++
++  <details class="all-details" id="all-details">
++  <summary>Details</summary>
+   <!-- analysis controls -->
+   <div class="card" style="margin-bottom:14px">
+     <div class="card-body controls">
+@@ -507,23 +556,11 @@
+     <div class="card-body" style="border-top:1px solid var(--border-soft);display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:10px;padding-bottom:10px">
+       <span style="font-size:10.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.06em">watchlist</span>
+       <span id="wl-chips" style="display:flex;gap:6px;flex-wrap:wrap"></span>
+-      <input type="text" id="wl-add" placeholder="+ add symbol" style="width:110px;padding:4px 8px;font-size:12px"
++      <input type="text" id="wl-add" placeholder="+ add symbol" style="width:120px;padding:4px 8px;font-size:12px;background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:7px"
+              autocomplete="off" spellcheck="false">
+     </div>
+   </div>
+ 
+-  <!-- Shown only when the server rejects a call for want of a token. Hidden
+-       by default; noteUnauthorized() reveals it. -->
+-  <div class="authbar" id="authbar" hidden>
+-    <b>This server has an API token set and this page is not sending it.</b>
+-    <span>Every panel below will stay empty until you enter it.</span>
+-    <input type="password" id="auth-tok" placeholder="API token"
+-           onchange="setApiToken(this.value); location.reload();"
+-           style="max-width:220px">
+-  </div>
+-
+-  <div class="status" id="status" style="margin-bottom:12px"></div>
+-
+   <!-- THE DAY TICKET — direction, the number to bid, when to sell.
+        Everything below this line is context for the decision, not the
+        decision. Rendered by renderTicket() from /api/ticket. -->
+@@ -619,6 +656,9 @@
+         <div class="badges" id="trust"></div>
+       </details>
+ 
++      <div class="card"><div class="card-head"><span class="card-title">Accuracy by timeframe</span></div>
++        <div class="card-body" id="rec-body" style="overflow-x:auto"><div class="empty-hint">Nothing graded yet.</div></div></div>
++
+       <div class="card" id="calib-card" style="display:none">
+         <div class="calib" id="calib"></div>
+       </div>
+@@ -679,6 +719,8 @@
+     </div>
+   </div>
+ 
++  </details>
++
+   <div class="disclaimer">Calibration analysis only — not financial advice. Predictions are stored locally and auto-graded every 30 minutes.</div>
+ </div>
+ 
+@@ -1187,7 +1229,7 @@ function renderData(j) {
+   const os = j.options_signal;
+   if (os && os.action) row('Options', os.action === 'SKIP'
+       ? '<span style="color:var(--amber)">⏸ NO TRADE</span> — <span style="font-weight:400;color:var(--muted)">' + esc((os.reasons || []).join('; ')) + '</span>'
+-        + (os.override_cost_x100 ? ' · overriding: <b>$' + os.override_cost_x100 + '/ct</b> at risk' : '')
++        + (os.max_loss_usd != null ? ' · max loss if traded: <b>$' + Math.round(os.max_loss_usd) + ' per contract</b>' : '')
+       : (os.action === 'CALL' ? '📈' : '📉') + ' <b>' + os.action + '</b> @' + fmt(os.strike) +
+         (os.chain ? ' · bid <b>$' + os.chain.bid_x100 + '</b>/ask $' + os.chain.ask_x100 + '/ct @' + esc(os.chain.expiry || '?') + ' exp <span class="hint">(chain — verify)</span>'
+           : ' · ~$' + os.premium + '/sh' + (os.premium_x100 ? ' ($' + os.premium_x100 + ')' : '') + ' <span class="hint">(model)</span>') +
+@@ -1235,7 +1277,7 @@ function renderCards(j) {
+   // line says so too; the ±0.05 fallback covers records without a verdict
+   if (p.direction || p.prob_up != null) {
+     const arrow = p.direction === 'up' ? '↑' : p.direction === 'down' ? '↓' : '→';
+-    let d = arrow + ' <b>' + esc((p.direction || '—').toUpperCase()) + '</b>';
++    let d = arrow + ' <b>' + esc(p.direction === 'none' ? 'NO DIRECTION' : (p.direction || '—').toUpperCase()) + '</b>';
+     if (p.prob_up != null) {
+       d += ' · P(up) <b>' + Math.round(p.prob_up * 100) + '%</b>';
+       if (p.confidence) d += ' <span class="hint">(' + esc(p.confidence.slice(0, 3)) + ')</span>';
+@@ -1272,9 +1314,12 @@ function renderCards(j) {
+       row('Verdict', '<span style="color:var(--amber)">⏸ NO TRADE · SKIP</span>'
+         + ' — <span style="font-weight:400;color:var(--muted)">' + esc((os.reasons || []).join('; ')) + '</span>');
+       // the price of overriding: per-ct outlay if the lean is taken anyway
+-      if (os.override_cost_x100)
+-        row('Overriding', 'taking the lean anyway: <b>$' + os.override_cost_x100
+-          + '/ct</b> at risk <span class="hint">(model prem basis — graded the same way after the fact)</span>');
++      if (os.max_loss_usd != null)
++        row('If you traded anyway', 'max loss <b>$' + Math.round(os.max_loss_usd)
++          + ' per contract</b> <span class="hint">(live ask + commission, at analysis time)</span>');
++      else if (os.override_cost_x100)
++        row('If you traded anyway', 'cost unknown — no live ask <span class="hint">(model value $'
++          + os.override_cost_x100 + ', for grading only)</span>');
+     } else {
+       let v = (os.action === 'CALL' ? '📈' : '📉') + ' <b>' + esc(os.action) + '</b> @' + fmt(os.strike);
+       if (os.chain) {
+@@ -1306,8 +1351,7 @@ function renderCards(j) {
+           + ' · ⏱ out at target — do not hold past');
+       }
+       // at-risk dollars for the account size actually traded (1–5 minis)
+-      const risk = os.chain ? Math.round(os.chain.mid_x100 * (1 + (os.cost_pct || 0) / 100))
+-        : (os.premium_x100 ? Math.round(os.premium_x100 * (1 + (os.cost_pct || 0) / 100)) : null);
++      const risk = os.max_loss_usd != null ? Math.round(os.max_loss_usd) : null;
+       if (risk) row('At risk', '<b>$' + risk + '/ct</b> · 1 ct $' + risk + ' · 5 ct $' + (risk * 5));
+       // the two numbers: buy ceiling (chain mid / model prem) and sell floor
+       // (buy + ATM_DELTA 0.5 × 1σ move) — the same derivation as the 🎯 push
+@@ -1369,6 +1413,57 @@ function renderCards(j) {
+   $('cards').style.display = 'grid';
+ }
+ 
++/* ================= the beginner card ================= */
++let cardView = 'day';
++function ageText(s) {
++  return s == null ? 'time unknown' : s < 90 ? 'updated ' + Math.round(s) + 's ago'
++    : 'updated ' + Math.round(s / 60) + ' min ago';
++}
++function renderCard(c) {
++  const pct = v => Math.round(v * 100) + '%';
++  const cls = { WAIT: 'wait', CLOSED: 'closed', 'PAPER CALL': 'call', 'PAPER PUT': 'put' }[c.verdict] || 'wait';
++  const row = (k, v) => v ? '<dt>' + k + '</dt><dd>' + v + '</dd>' : '';
++  const k = c.cost;
++  $('bc-body').innerHTML =
++    '<div class="bc-verdict ' + cls + '">' + esc(c.verdict) + (c.verdict === 'WAIT' ? ' <span style="font-size:18px">no trade now</span>' : '') + '</div>'
++    + '<div class="bc-reason">' + esc(c.reason || '') + '.</div><dl class="bc-rows">'
++    + row('Price', c.price == null ? 'unavailable' : esc(c.symbol.replace('^', '')) + ' <b>' + fmt(c.price) + '</b> <small>'
++        + (c.price_delayed ? 'delayed, ' : '') + (c.market === 'OPEN' ? ageText(c.price_age_sec) : 'last price') + '</small>')
++    + row('Chance of rising', c.chance_up == null ? '' : pct(c.chance_up) + (c.made_at ? ' <small>forecast at ' + esc(c.made_at) + ' ET</small>' : ''))
++    + row('Likely range', c.range ? '<b>' + fmt(c.range[0]) + ' to ' + fmt(c.range[1]) + '</b> <small>' + esc(c.range_note || '') + '</small>' : '')
++    + row('What would change this', c.trigger ? esc(c.trigger) : '')
++    + row('What a trade costs', k ? esc(k.side) + ' ' + esc(k.strike) + ': cost $' + Math.round(k.cost_usd) + ', max loss $' + Math.round(k.max_loss_usd)
++        + ', break-even ' + fmt(k.break_even) + ' <small>one contract at the ask, expiry ' + esc(k.expiry) + '; check your broker</small>' : '')
++    + row('Track record', esc((c.track || {}).text || 'Not proven'))
++    + row('Paper results', c.paper && c.paper.closed ? c.paper.closed + ' trades, ' + c.paper.wins + ' wins, total '
++        + (c.paper.total_pnl_usd < 0 ? '−$' : '$') + Math.abs(Math.round(c.paper.total_pnl_usd)) : '')
++    + '</dl>';
++}
++async function loadCard() {
++  const view = cardView;
++  try {
++    const res = await fetch('/api/card?symbol=' + encodeURIComponent(state.symbol) + '&view=' + view);
++    if (!res.ok) throw new Error(res.status);
++    const c = await res.json();
++    if (view === cardView) renderCard(c);
++  } catch (e) {
++    $('bc-body').innerHTML = '<div class="bc-verdict wait">WAIT</div><div class="bc-reason">The app could not load current data. Do not act on an old screen.</div>';
++  }
++}
++document.querySelectorAll('.bc-tabs button').forEach(b => b.addEventListener('click', () => {
++  cardView = b.dataset.v;
++  document.querySelectorAll('.bc-tabs button').forEach(x => {
++    x.classList.toggle('active', x === b); x.setAttribute('aria-pressed', x === b);
++  });
++  loadCard();
++}));
++$('bc-run').addEventListener('click', () => {
++  const h = cardView === 'day' ? 'close' : '30m';
++  $('horizon').value = h;
++  document.querySelectorAll('#presets button').forEach(x => x.classList.toggle('active', x.dataset.h === h));
++  $('go').click();
++});
++
+ /* ================= session board =================
+    The trading day as a slot map: per-slot priced corridors (U-shaped sigma
+    ladder), session levels, the 30-min verdicts dropped into their slot, and
+@@ -1381,6 +1476,10 @@ function renderCards(j) {
+ function usd(x100) {
+   return x100 == null ? null : '$' + (x100 / 100).toFixed(2);
+ }
++/* x100 is cents per SHARE. A contract is 100 shares, so the same number read
++   as dollars IS the per-contract amount. Printing usd() beside the words "per
++   contract" showed an $87 worst case as $0.87. */
++function usdCt(x100) { return x100 == null ? null : '$' + Math.round(x100); }
+ 
+ async function loadTicket() {
+   try {
+@@ -1389,6 +1488,7 @@ async function loadTicket() {
+     renderTicket(await res.json());
+   } catch (e) { /* the ticket is an addition; the page still works without it */ }
+   loadAnalysis();
++  loadCard();
+ }
+ 
+ /* What the market is charging, and whether this app can claim an edge on it.
+@@ -1562,7 +1662,7 @@ function renderTicket(t) {
+ 
+   // --- step 2: the number to bid
+   if (b.action === 'quote') {
+-    $('tk-2v').innerHTML = usd(b.limit_x100) + ' <small>/ contract</small>';
++    $('tk-2v').innerHTML = usd(b.limit_x100) + ' <small>= ' + usdCt(b.limit_x100) + ' per contract</small>';
+     // The spread is the cost of crossing. It is not the risk: the same contract
+     // ranged 76-115% of its close across five real sessions while quoting a 5%
+     // spread, so the number that decides whether the step-3 levels mean anything
+@@ -1605,12 +1705,12 @@ function renderTicket(t) {
+   if (x.limit_x100 != null) {
+     risk.style.display = 'flex';
+     risk.innerHTML =
+-      '<span>win <b>' + usd(x.profit_x100) + '</b></span>' +
+-      '<span>lose <b>' + usd(x.loss_x100) + '</b></span>' +
++      '<span>win <b>' + usdCt(x.profit_x100) + '</b></span>' +
++      '<span>lose <b>' + usdCt(x.loss_x100) + '</b></span>' +
+       '<span>reward:risk <b>' + (x.reward_risk == null ? '—' : x.reward_risk + ':1') + '</b></span>' +
+-      '<span class="worst">worst case <b>−' + usd(x.max_loss_x100) + '</b> per contract</span>' +
++      '<span class="worst">worst case <b>−' + usdCt(x.max_loss_x100) + '</b> per contract</span>' +
+       '<span>breakeven <b>' + (x.breakeven_move == null ? '—' : x.breakeven_move + ' pts') + '</b></span>' +
+-      '<span style="margin-left:auto">friction ' + usd(x.friction_x100) +
++      '<span style="margin-left:auto">friction ' + usdCt(x.friction_x100) +
+       ' (spread + commission) · <b>not risk free</b></span>';
+   } else {
+     risk.style.display = 'none';
+@@ -1649,7 +1749,7 @@ function renderSession(j) {
+     + ' · ' + esc(sess.open) + '–' + esc(sess.close) + ' ET'
+     + ' <span class="score">'
+     + (sc.calls ? '✓' + (sc.hits || 0) + ' ✗' + ((sc.calls || 0) - (sc.hits || 0)) + ' of ' + sc.calls + ' · ' : '')
+-    + 'slots ' + (sc.slots_done || 0) + '/' + (sc.of || 0) + '</span>';
++    + 'slots ' + (sc.slots_done || 0) + '/' + (sc.of || 0) + (sc.missed ? ' · ' + sc.missed + ' missed' : '') + '</span>';
+   const statusHtml = j.status
+     ? '<div class="lv" style="border-bottom:none;padding:2px 0 6px"><span class="hint">' + esc(j.status) + '</span></div>'
+     : '';
+@@ -1697,11 +1797,11 @@ function renderSession(j) {
+       const tgt = pr.point != null
+         ? ' <span class="hint" title="point prediction (price target)">→ ' + fmt(pr.point) + '</span>' : '';
+       const mu = pr.move_usd != null
+-        ? ' <span class="hint" title="gross expected move, $ per contract (100× pts), before premium &amp; costs">'
++        ? ' <span class="hint" title="an ESTIMATE of the move in index dollars, not a trade result">est. move '
+           + (pr.move_usd >= 0 ? '+' : '−') + '$' + Math.abs(pr.move_usd) + '/ct</span>' : '';
+       const prem = pr.premium_x100 != null
+-        ? ' <span class="hint" title="ATM premium estimate, $ per contract">~$' + Math.round(pr.premium_x100) + '/ct</span>' : '';
+-      sig = '<span class="sig">' + chip + esc((pr.direction || '').toUpperCase()) + pu + hit + tgt + mu + prem + '</span>';
++        ? ' <span class="hint" title="model value of the option, not a market price">model price ~$' + Math.round(pr.premium_x100) + '/ct</span>' : '';
++      sig = '<span class="sig">' + chip + esc(pr.direction === 'none' ? 'NO DIRECTION' : (pr.direction || '').toUpperCase()) + pu + hit + tgt + mu + prem + '</span>';
+     }
+     if (!pr && s.plan) {
+       // conditional plan row: structural lean + the slot's own numbers
+@@ -1728,7 +1828,7 @@ function renderSession(j) {
+       const tgt = pl.target != null
+         ? ' <span class="hint" title="scenario price at slot end if the drift persists">→ ' + fmt(pl.target) + '</span>' : '';
+       const du = pl.usd_drift != null
+-        ? ' <span class="hint" title="gross $ per contract of one slot\u0027s drift (100× pts), before costs">'
++        ? ' <span class="hint" title="gross $ per contract of one slot\u0027s drift (100× pts), before costs">est. move '
+           + (pl.usd_drift >= 0 ? '+' : '−') + '$' + Math.abs(pl.usd_drift) + '/ct</span>' : '';
+       const cond = llm.condition
+         ? '<span class="hint" style="display:block">' + esc(llm.condition) + '</span>' : '';
+@@ -1737,8 +1837,9 @@ function renderSession(j) {
+         + (pl.as_of ? ' <span class="hint">as of ' + esc(pl.as_of) + '</span>' : '')
+         + '</span>' + cond;
+     }
+-    const corridor = s.band
+-      ? '<span class="hint" title="' + s.sigma_pct + '% priced 1σ per slot">[' + fmt(s.band[0]) + '–' + fmt(s.band[1]) + ']</span>'
++    if (s.missed) sig = '<span class="badge warn">MISSED</span> <span class="hint">' + esc(s.missed) + '</span>';
++    const corridor = s.band_source === 'not recorded' ? '<span class="hint">not recorded</span>' : s.band
++      ? '<span class="hint" title="' + s.sigma_pct + '% typical move · ' + esc(s.band_source || '') + '">[' + fmt(s.band[0]) + '–' + fmt(s.band[1]) + ']</span>'
+         + (s.usd_band != null ? ' <span class="hint" title="priced 1σ move in $ per contract (100× pts)">±$' + s.usd_band + '</span>' : '')
+       : (s.sigma_pts != null ? '<span class="hint">±' + fmt(s.sigma_pts) + ' pts (' + s.sigma_pct + '%)</span>' : '');
+     return '<tr class="' + esc(s.status) + (s.plan && !pr ? ' planned' : '') + '"><td class="slot"><span class="st">' + stIcon + '</span> '
+@@ -1770,7 +1871,21 @@ document.querySelectorAll('.tab-bar button').forEach(b =>
+   }));
+ 
+ /* ================= accuracy strip ================= */
++async function loadRecord() {
++  try {
++    const j = await (await fetch('/api/record?symbol=' + encodeURIComponent(state.symbol))).json();
++    if (!j.rows || !j.rows.length) return;
++    const p = v => v == null ? '—' : Math.round(v * 100) + '%';
++    $('rec-body').innerHTML = '<table class="rec"><tr><th>Timeframe</th><th>Forecasts</th><th>Direction right</th><th>Range held</th><th>Against “no change”</th><th>Verdict</th></tr>'
++      + j.rows.map(r => '<tr><td>' + esc(r.name) + '</td><td>' + r.n + ' over ' + r.days + ' days</td><td>' + p(r.hit_rate)
++        + (r.hit_ci ? ' <span class="hint">(' + p(r.hit_ci[0]) + ' to ' + p(r.hit_ci[1]) + ', ' + r.n_calls + ' calls)</span>' : '')
++        + '</td><td>' + p(r.band85) + ' <span class="hint">goal 85%</span></td><td>'
++        + (r.skill_vs_no_change == null ? '—' : (r.skill_vs_no_change >= 0 ? 'better by ' : 'worse by ') + Math.abs(Math.round(r.skill_vs_no_change * 100)) + '%')
++        + '</td><td><b>' + esc(r.label) + '</b></td></tr>').join('') + '</table>';
++  } catch (e) { /* keep the last table */ }
++}
+ async function loadCalib() {
++  loadRecord();
+   try {
+     const res = await fetch('/api/calibration');
+     const c = await res.json();
+@@ -1790,7 +1905,7 @@ async function loadCalib() {
+       return;
+     }
+     $('calib').innerHTML =
+-      '<span class="title">Tool accuracy record</span>' +
++      '<span class="title">All horizons mixed (technical)</span>' +
+       '<span>scored <b>' + c.n + '</b></span>' +
+       '<span>MAE <b>' + (c.mae_pct != null ? c.mae_pct + '%' : '—') + '</b></span>' +
+       '<span>skill vs naive <b>' + (c.skill_vs_naive != null ? fmtSigned(c.skill_vs_naive*100, 0) + '%' : '—') + '</b></span>' +
+@@ -2138,7 +2253,8 @@ async function loadSettings() {
+   $('set-body').innerHTML =
+   '<div class="set-sec"><h3>Telegram push</h3>' +
+     '<div class="set-row"><label>Notifications</label>' +
+-      '<input type="checkbox" ' + (tg.enabled ? 'checked' : '') + ' onchange="patchSettings({telegram:{enabled:this.checked}})">' +
++      '<input type="checkbox" ' + (tg.active ? 'checked ' : '') + (tg.locked_off ? 'disabled ' : '') + 'onchange="patchSettings({telegram:{enabled:this.checked}})">' +
++      (tg.locked_off ? '<span class="hint">off on this machine (TELEGRAM_ENABLED=false)</span>' : '') +
+       '<span class="hint">' + (tgs.token_set ? 'token set' : '⚠ no bot token — pushes will not send') +
+       (tg.token_mask ? ' · ' + sEsc(tg.token_mask) : '') + '</span></div>' +
+     '<div class="set-row"><label>Default group chat</label>' +
+@@ -2435,6 +2551,7 @@ fetch('/api/settings').then(r => r.json())
+   .then(s => applyDefaultHorizon((s.predict || {}).default_horizon)).catch(() => {});
+ // keep tracking fresh so a grading pass updates the verdict without a reload
+ setInterval(pollTracking, 30000);
++setInterval(loadCard, 30000);
+ loadCalib();
+ loadHeal();
+ loadAccLog();
+diff --git a/src/predict/telegram.py b/src/predict/telegram.py
+index 7169a81..88a5f37 100644
+--- a/src/predict/telegram.py
++++ b/src/predict/telegram.py
+@@ -32,6 +32,11 @@ ET = ZoneInfo("America/New_York")
+ 
+ 
+ def _post(method: str, payload: dict):
++    # The switch lives HERE, at the only function that opens a socket. It used
++    # to be checked in _send_ret alone, so "off" still polled getUpdates every
++    # 15 seconds for fill commands and resolved chat names from Settings.
++    if not settings.tg_enabled():
++        return None
+     token = settings.tg_token()
+     if not token:
+         return None
+@@ -441,7 +446,7 @@ def fmt_ticket(t: dict) -> str:
+     if b.get("action") == "quote":
+         lines.append(
+             f"💵 <b>BID</b> work a limit at <b>${b['limit_x100'] / 100:.2f}</b>"
+-            f"/ct — mid ${b['mid_x100'] / 100:.2f}, spread {b.get('spread_pct')}% "
++            f" (${b['limit_x100']} per contract) — mid ${b['mid_x100'] / 100:.2f}, spread {b.get('spread_pct')}% "
+             f"<i>(never above ${b['never_above_x100'] / 100:.2f})</i>")
+         lines.append(f"　{_esc(b.get('expiry'))} <b>{_esc(b.get('strike'))}"
+                      f"{(side or 'C')[0]}</b> · quoted {_esc(_hhmm(b.get('quoted_at')))}")
+@@ -455,17 +460,17 @@ def fmt_ticket(t: dict) -> str:
+         if x.get("out_by_date") and x["out_by_date"] != ticket_mod.now_day(t):
+             out_by += f" {_esc(x['out_by_date'][5:])}"
+         lines.append(
+-            f"🔔 <b>SELL</b> at <b>${x['tp_value_x100'] / 100:.2f}</b>/ct when "
++            f"🔔 <b>SELL</b> at <b>${x['tp_value_x100'] / 100:.2f}</b> when "
+             f"spot ≥ {_esc(x['take_profit'])} · <b>CUT</b> at "
+             f"${x['cut_value_x100'] / 100:.2f} when spot ≤ {_esc(x['cut'])} · "
+             f"OUT BY {out_by}")
+         lines.append(
+-            f"　win <b>${x['profit_x100'] / 100:.2f}</b> / lose "
+-            f"${x['loss_x100'] / 100:.2f} ({_esc(x['reward_risk'])}:1) · "
++            f"　win <b>${x['profit_x100']}</b> / lose "
++            f"${x['loss_x100']} per contract ({_esc(x['reward_risk'])}:1) · "
+             f"breakeven {_esc(x['breakeven_move'])} pts")
+         lines.append(
+-            f"　<i>worst case −${x['max_loss_x100'] / 100:.2f}/ct "
+-            f"(premium + ${x['friction_x100'] / 100:.2f} friction) — "
++            f"　<i>worst case −${x['max_loss_x100']} per contract "
++            f"(the ask + commission) — "
+             f"not risk free</i>")
+     elif x.get("action") == "plan":
+         lines.append(f"🔔 <b>EXIT</b> at {_esc(x['take_profit'])} · cut "
+diff --git a/src/predict/ticket.py b/src/predict/ticket.py
+index 247d7dc..dc07124 100644
+--- a/src/predict/ticket.py
++++ b/src/predict/ticket.py
+@@ -185,6 +185,9 @@ def direction(symbol: str, rec: dict | None, consensus: dict,
+         return out
+ 
+     out["prob_up"] = round(float(prob), 3)
++    if (rec.get("prediction") or {}).get("direction_conflict"):
++        out["reasons"].append("the probability and the price target point "
++                              "opposite ways — no direction")
+     p = float(prob)
+ 
+     # --- the tape has to agree, or the day thesis is contradicted -----------
+@@ -446,7 +449,16 @@ def exit_plan(side: str, spot: float | None, sigma_pct: float | None,
+     profit_x100 = tp_value_x100 - limit_x100 - friction_x100
+     loss_x100 = limit_x100 - cut_value_x100 + friction_x100
+     # the worst case is not the cut: it is the contract going to zero
+-    max_loss_x100 = limit_x100 + friction_x100
++    # priced at the ASK, because that is what a fill can cost; the ask already
++    # contains the entry spread
++    from .options import max_loss_usd
++    ask_x100 = bid_out.get("ask_x100") or limit_x100
++    max_loss_x100 = round(max_loss_usd(ask_x100 / 100.0, comm_x100))
++    strike = bid_out.get("strike")
++    breakeven = None
++    if strike is not None:
++        ask = ask_x100 / 100.0
++        breakeven = round(float(strike) + ask if call else float(strike) - ask, 2)
+ 
+     out.update({
+         "limit_x100": limit_x100,
+@@ -455,6 +467,7 @@ def exit_plan(side: str, spot: float | None, sigma_pct: float | None,
+         "profit_x100": profit_x100,
+         "loss_x100": loss_x100,
+         "max_loss_x100": max_loss_x100,
++        "breakeven_price": breakeven,
+         "friction_x100": friction_x100,
+         "reward_risk": (round(profit_x100 / loss_x100, 2)
+                         if loss_x100 and loss_x100 > 0 else None),
+@@ -610,6 +623,7 @@ def build(symbol: str, now: datetime | None = None,
+     rec_spot = feats.get("spot") or snap.get("spot")
+     sigma_pct = feats.get("horizon_sigma_pct") or snap.get("sigma_pct")
+     t["sigma_pct"] = sigma_pct
++    t["sigma_minutes"] = (rec.get("horizon") or {}).get("trading_minutes_ahead")
+     t["spot_as_of"] = rec.get("created_at")
+ 
+     # The strike you buy and the levels you exit at are a function of the
+@@ -684,7 +698,31 @@ def build(symbol: str, now: datetime | None = None,
+     if t["exit"].get("action") != "plan":
+         t["reasons"].extend(t["exit"]["reasons"])
+ 
+-    if d["action"] != "SKIP" and b["action"] == "quote":
++    # --- is the price current? ---------------------------------------------
++    # A 30-minute call on a 15-minute-old price is half over before it starts.
++    # Only asked while the market is open; overnight the last bar is the price.
++    age = limit = None
++    if "market" not in t and now.hour * 60 + now.minute >= config.MARKET_OPEN_MIN:
++        from . import quality as quality_mod
++        try:
++            limit = float(settings_mod.load()["predict"]["price_max_age_sec"])
++        except Exception:
++            limit = 60.0
++        age = quality_mod.price_age_sec(symbol, now)
++        t["price_delayed"] = age is None or age > limit
++        try:
++            q_age = (now - datetime.fromisoformat(chain["fetched_at"])).total_seconds()
++            t["quote_fetched_sec_ago"] = round(max(q_age, 0.0))
++        except Exception:
++            pass
++    t["price_age_sec"] = age
++    if t.get("price_delayed"):
++        t["reasons"].append(
++            "price delayed — the newest price is "
++            + (f"{age:.0f} seconds old" if age is not None else "unavailable")
++            + f" and the limit is {limit:.0f}")
++
++    if d["action"] != "SKIP" and b["action"] == "quote" and not t.get("price_delayed"):
+         t["tradable"] = True
+         x = t["exit"]
+         # Does the move the model actually claims pay for the trade? The
+@@ -764,7 +802,7 @@ def ticket_line(t: dict) -> str:
+                         if t.get("max_loss_pct_of_account") is not None else ""
+             line4 = (f"        win ${x['profit_x100']} / lose ${x['loss_x100']} "
+                      f"→ {x['reward_risk']}:1 · worst case −${x['max_loss_x100']}/ct "
+-                     f"(premium ${x['limit_x100']} + ${x['friction_x100']} friction)"
++                     f"(the ask + commission)"
+                      f"{acct_note} · breakeven {x['breakeven_move']} pts")
+         else:
+             # points are known, dollars are not — the contract is unpriced
+diff --git a/src/predict/tuning.py b/src/predict/tuning.py
+index d238506..4f9e103 100644
+--- a/src/predict/tuning.py
++++ b/src/predict/tuning.py
+@@ -46,8 +46,9 @@ ALPHA_DEFAULT = 0.35        # neutral prior — mirrors stability.ALPHA_BASE
+ ALPHA_MIN, ALPHA_MAX = 0.15, 0.90
+ EWMA_RATE = 0.15            # delta smoothing
+ DEADBAND = 0.005            # |EWMA delta| below this = smoothing is fine
+-STEP = 0.08                 # multiplicative move when outside deadband
+-MIN_N = 8                   # paired samples before the first move
++STEP = 0.05                 # multiplicative move when outside deadband
++MIN_N = 50                  # paired samples before the first move
++ONE_MOVE_A_DAY = True
+ COOLDOWN = 2                # samples skipped after a move (damper)
+ QUIET_SETTLE = 12           # consecutive quiet updates => settled
+ HISTORY_LEN = 30
+@@ -136,14 +137,17 @@ def update_from_score(score: dict) -> dict:
+                    "n": st["n"]}
+ 
+         old = float(st["alpha_base"])
++        today = datetime.now(ET).date().isoformat()
+         may_move = (st["n"] >= MIN_N and abs(st["ewma_delta"]) > DEADBAND
+-                    and st["since_move"] > COOLDOWN)
++                    and st["since_move"] > COOLDOWN
++                    and not (ONE_MOVE_A_DAY and st.get("moved_on") == today))   # at most one a day
+         if may_move:
+             new = old * (1 - STEP) if st["ewma_delta"] > 0 else old * (1 + STEP)
+             new = round(min(max(new, ALPHA_MIN), ALPHA_MAX), 4)
+             if abs(new - old) > 1e-4:
+                 st["alpha_base"] = new
+                 st["since_move"] = 0
++                st["moved_on"] = today
+                 st["quiet"] = 0
+                 st["settled"] = False
+                 winner = "stabilized" if st["ewma_delta"] > 0 else "raw"
+diff --git a/src/predict/validate.py b/src/predict/validate.py
+index 7f8e781..3f0dff8 100644
+--- a/src/predict/validate.py
++++ b/src/predict/validate.py
+@@ -45,6 +45,7 @@ def validate(prediction: dict | None, feats: dict) -> tuple[dict | None, list[st
+     spot = feats.get("spot")
+     sigma = feats.get("horizon_sigma_pct")
+     tmin = (feats.get("horizon") or {}).get("trading_minutes_ahead")
++    floor = round(MIN_BAND_SIGMA * float(feats.get("band_scale") or 1.0), 4)
+ 
+     # --- 1. probability caps ---
+     p = prediction.get("prob_up")
+@@ -83,14 +84,14 @@ def validate(prediction: dict | None, feats: dict) -> tuple[dict | None, list[st
+                 lo, hi = prediction[key]
+             width_sigma = ((hi - lo) / 2) / spot * 100 / sigma if sigma else None
+             if width_sigma is not None:
+-                if key == "range_85" and width_sigma < MIN_BAND_SIGMA:
+-                    # widen to MIN_BAND_SIGMA around midpoint
++                if key == "range_85" and width_sigma < floor:
++                    # widen to floor around midpoint
+                     mid = (hi + lo) / 2
+-                    half = sigma * MIN_BAND_SIGMA / 100 * spot
++                    half = sigma * floor / 100 * spot
+                     prediction[key] = [round(mid - half, 2), round(mid + half, 2)]
+                     flags.append(
+-                        f"range_85 width was only {width_sigma:.1f}σ (<{MIN_BAND_SIGMA}σ) "
+-                        f"— widened to {MIN_BAND_SIGMA}σ band"
++                        f"range_85 width was only {width_sigma:.1f}σ (<{floor}σ) "
++                        f"— widened to {floor}σ band"
+                     )
+                 elif width_sigma > MAX_BAND_SIGMA:
+                     flags.append(f"{key} spans {width_sigma:.1f}σ — suspiciously wide, verify thesis")
+@@ -128,3 +129,40 @@ def validate(prediction: dict | None, feats: dict) -> tuple[dict | None, list[st
+             flags.append(f"{k} was NaN/inf — removed")
+ 
+     return prediction, flags
++
++
++def resolve_direction(prediction: dict | None, spot, up_min: float = 0.55,
++                      down_max: float = 0.45) -> list[str]:
++    """The ONE direction, derived from the final P(up). Edits in place.
++
++    Runs last, after every adjustment to the probability and to the point. The
++    model's own word used to survive next to a probability that later steps had
++    moved, so the page printed "UP 60%" over a target below spot and "DOWN"
++    over P(up) 54%.
++
++    When the point sits on the other side of spot, the read contradicts itself
++    and there is no direction. The point is NOT moved to force agreement."""
++    if not prediction:
++        return []
++    said = prediction.get("direction")
++    prediction.setdefault("direction_model", said)
++    prediction["direction_conflict"] = False
++    p = prediction.get("prob_up")
++    if p is None:
++        prediction["direction"] = "none"
++        return ["no probability — direction set to none"]
++    p = float(p)
++    d = "up" if p >= up_min else "down" if p <= down_max else "none"
++    flags = []
++    pt = prediction.get("point_prediction")
++    if d != "none" and pt is not None and spot:
++        gap = float(pt) - float(spot)
++        if (d == "up" and gap < 0) or (d == "down" and gap > 0):
++            prediction["direction_conflict"] = True
++            flags.append(f"P(up) {p:.2f} says {d} but the point {pt} is on the "
++                         f"other side of spot {spot} — no direction")
++            d = "none"
++    if said != d and not flags:
++        flags.append(f"direction '{said}' replaced by '{d}' (P(up) {p:.2f})")
++    prediction["direction"] = d
++    return flags
+diff --git a/tests/test_adaptive.py b/tests/test_adaptive.py
+index 8fc9c64..810350e 100644
+--- a/tests/test_adaptive.py
++++ b/tests/test_adaptive.py
+@@ -118,8 +118,9 @@ def test_prob_bias_goes_negative_on_repeated_overconfidence(state_file):
+         # predict 0.95 up, market goes down every time
+         adaptive.update(_score(in_85=True, actual=731.0, spot=733.0,
+                                resid=0.3, prob_up=0.95))
+-    bias = adaptive.get_prob_bias()
++    bias = adaptive.load_state()["prob_bias"]
+     assert bias < 0
++    assert adaptive.get_prob_bias() == 0.0      # learned, not applied: n < 50
+     assert abs(bias) <= adaptive.PROB_BIAS_CLIP
+ 
+ 
+@@ -127,6 +128,9 @@ def test_apply_to_prediction_uses_bias(state_file):
+     for _ in range(12):
+         adaptive.update(_score(in_85=True, actual=731.0, spot=733.0,
+                                resid=0.3, prob_up=0.95))
++    st = adaptive.load_state()
++    st["n_prob"], st["applied"]["prob"] = adaptive.MIN_APPLY_N, -0.2
++    adaptive.save_state(st)
+     pred = {"prob_up": 0.95, "point_prediction": 733.0}
+     adaptive.apply_to_prediction(pred)
+     assert pred["prob_up"] < 0.95
+@@ -148,6 +152,7 @@ def test_drift_widening_expires(state_file):
+     st = adaptive.load_state()
+     st["drift"]["active"] = True
+     st["drift"]["updates_left"] = 1
++    st["n_band"] = adaptive.MIN_APPLY_N
+     adaptive.save_state(st)
+     # wide scale while active
+     assert adaptive.get_band_scale() > 1.0
+@@ -168,13 +173,12 @@ def test_no_drift_on_random_residuals(state_file):
+ 
+ def test_apply_to_feats_scales_sigma_and_bands(state_file):
+     st = adaptive.load_state()
+-    st["sigma_scale"] = 1.5
+-    st["n_sigma"] = 100  # defeat shrinkage for the test
++    st["applied"]["sigma"] = 1.4
++    st["n_sigma"] = 100
+     adaptive.save_state(st)
+     feats = {"spot": 700.0, "horizon_sigma_pct": 0.4}
+     notes = adaptive.apply_to_feats(feats)
+-    # shrinkage applies even at n=100: weight = 100/(100+15)
+-    scale = 1 + 0.5 * 100 / 115
++    scale = 1.4
+     assert feats["horizon_sigma_pct"] == pytest.approx(0.4 * scale, abs=0.005)
+     s = feats["horizon_sigma_pct"] / 100
+     lo, hi = feats["bands"]["one_sigma"]
+diff --git a/tests/test_analysis.py b/tests/test_analysis.py
+index f3f26f4..c49abbb 100644
+--- a/tests/test_analysis.py
++++ b/tests/test_analysis.py
+@@ -117,11 +117,14 @@ def test_no_sigma_means_no_cover_claim_rather_than_a_zero(wired):
+     assert c["covers"] is False
+ 
+ 
+-def test_the_market_iv_comes_from_the_chain_not_from_the_model(wired):
++def test_the_market_iv_comes_from_the_quote_not_from_the_model(wired, monkeypatch):
++    """Solved from the bid and ask, never copied from the chain's IV column."""
++    from predict import options
++    monkeypatch.setattr(options, "market_iv", lambda *a, **k: {"iv_pct": 6.6})
+     wired["tk"] = tk(action="CALL", side="CALL")
+     out = analysis.build("^XSP")
+-    assert out["charge"]["CALL"]["market_iv_pct"] == 8.19
+-    assert out["vol"]["sides"]["CALL"]["market_iv_pct"] == 8.19
++    assert out["charge"]["CALL"]["market_iv_pct"] == 6.6
++    assert out["vol"]["sides"]["CALL"]["market_iv_pct"] == 6.6
+ 
+ 
+ def test_an_app_forecast_above_the_market_is_not_offered_as_a_discount(wired):
+@@ -135,7 +138,9 @@ def test_an_app_forecast_above_the_market_is_not_offered_as_a_discount(wired):
+     assert "you pay the market's IV" in note
+ 
+ 
+-def test_a_forecast_within_a_point_of_the_market_is_called_what_it_is(wired):
++def test_a_forecast_within_a_point_of_the_market_is_called_what_it_is(wired, monkeypatch):
++    from predict import options
++    monkeypatch.setattr(options, "market_iv", lambda *a, **k: {"iv_pct": 8.19})
+     # 0.1588% x sqrt(252) = 2.52 ... pick sigma so the annualized figure
+     # lands within 1pp of the 8.19 the fixture quotes.
+     wired["tk"] = tk(action="CALL", side="CALL", sigma_pct=0.52)
+diff --git a/tests/test_analyze_sampling.py b/tests/test_analyze_sampling.py
+index 3ff1786..e3bb638 100644
+--- a/tests/test_analyze_sampling.py
++++ b/tests/test_analyze_sampling.py
+@@ -46,10 +46,10 @@ def stub(monkeypatch, tmp_path):
+     monkeypatch.setattr(feat_mod, "compute_features", lambda data, hz: dict(FIXED_FEATS))
+     monkeypatch.setattr(signals, "enrich", lambda s, f, h: {})
+     monkeypatch.setattr(adaptive, "apply_to_feats", lambda f, s: {})
+-    monkeypatch.setattr(adaptive, "apply_to_prediction", lambda p, s: p)
+-    monkeypatch.setattr(adaptive, "summary", lambda s=None: {})
++    monkeypatch.setattr(adaptive, "apply_to_prediction", lambda p, s, t=None: p)
++    monkeypatch.setattr(adaptive, "summary", lambda s=None, t=None: {})
+     monkeypatch.setattr(scoring, "score_all", lambda: None)
+-    monkeypatch.setattr(scoring, "calibration_stats", lambda: {})
++    monkeypatch.setattr(scoring, "calibration_stats", lambda **k: {})
+     monkeypatch.setattr(scoring, "bias_correction", lambda s, t: None)
+     monkeypatch.setattr(validate, "validate", lambda parsed, feats: (parsed, []))
+     monkeypatch.setattr(telegram, "notify_prediction", lambda rec, fname: None)
+diff --git a/tests/test_audit_fixes.py b/tests/test_audit_fixes.py
+index 8385564..2306d94 100644
+--- a/tests/test_audit_fixes.py
++++ b/tests/test_audit_fixes.py
+@@ -91,7 +91,7 @@ def sym_state(tmp_path, monkeypatch):
+ def test_controller_state_is_per_symbol(sym_state):
+     adaptive.update({"symbol": "^XSP", "in_85": False, "residual_pct": 0.8})
+     adaptive.update({"symbol": "^XSP", "in_85": False, "residual_pct": 0.8})
+-    assert adaptive.get_band_scale("^XSP") > 1.0
++    assert adaptive.load_state("^XSP")["band_scale"] > 1.0
+     # a different symbol must NOT inherit ^XSP's learned widening
+     assert adaptive.get_band_scale("NVDA") == pytest.approx(1.0)
+     assert adaptive.load_state("NVDA")["n_band"] == 0
+diff --git a/tests/test_autorefresh.py b/tests/test_autorefresh.py
+index c210212..ffbabba 100644
+--- a/tests/test_autorefresh.py
++++ b/tests/test_autorefresh.py
+@@ -88,7 +88,7 @@ def _tick_env(monkeypatch, analyze_impl):
+ def test_run_due_retries_failed_slot_and_alerts_once(datadir, monkeypatch):
+     calls = {"n": 0}
+ 
+-    def boom(symbol, horizon):
++    def boom(symbol, horizon, trigger=None):
+         calls["n"] += 1
+         raise RuntimeError("llm down")
+ 
+@@ -107,7 +107,7 @@ def test_run_due_retries_failed_slot_and_alerts_once(datadir, monkeypatch):
+ def test_run_due_success_claims_slot_and_skips_second_tick(datadir, monkeypatch):
+     calls = {"n": 0}
+ 
+-    def ok(symbol, horizon):
++    def ok(symbol, horizon, trigger=None):
+         calls["n"] += 1
+         return {"prediction": {"point_prediction": 744.0, "direction": "up",
+                                "prob_up": 0.62},
+@@ -150,7 +150,7 @@ def test_day_call_runs_once_per_session_on_the_close_horizon(datadir, monkeypatc
+     paper book was being driven by slot calls."""
+     horizons = []
+ 
+-    def ok(symbol, horizon):
++    def ok(symbol, horizon, trigger=None):
+         horizons.append((symbol, horizon))
+         return {"prediction": {"direction": "up", "prob_up": 0.66},
+                 "features": {"horizon_sigma_pct": 0.72},
+@@ -174,7 +174,7 @@ def test_a_missed_day_call_still_fires_later_in_the_session(datadir, monkeypatch
+     floor and the lock is the guard, so 10:15 still gets its call."""
+     horizons = []
+ 
+-    def ok(symbol, horizon):
++    def ok(symbol, horizon, trigger=None):
+         horizons.append(horizon)
+         return {"prediction": {"direction": "down", "prob_up": 0.31},
+                 "features": {}, "options_signal": {"action": "PUT"}}
+@@ -188,7 +188,7 @@ def test_a_missed_day_call_still_fires_later_in_the_session(datadir, monkeypatch
+ def test_a_failed_day_call_releases_the_claim_and_alerts_once(datadir, monkeypatch):
+     calls = {"n": 0}
+ 
+-    def boom(symbol, horizon):
++    def boom(symbol, horizon, trigger=None):
+         calls["n"] += 1
+         raise RuntimeError("llm down")
+ 
+diff --git a/tests/test_day_ticket.py b/tests/test_day_ticket.py
+index 3b7ce9a..649bf5e 100644
+--- a/tests/test_day_ticket.py
++++ b/tests/test_day_ticket.py
+@@ -222,12 +222,12 @@ def test_no_sigma_means_no_invented_levels():
+     assert any("invented" in r for r in x["reasons"])
+ 
+ 
+-def test_the_worst_case_is_the_premium_plus_friction():
++def test_the_worst_case_is_the_ask_plus_commission():
+     """Not the cut level. A gap through the stop loses the whole contract,
+     and a ticket that only prices the cut is lying about the risk."""
+     b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
+     x = ticket.exit_plan("CALL", 740.0, 0.50, b, CFG, NOON)
+-    assert x["max_loss_x100"] == x["limit_x100"] + x["friction_x100"]
++    assert x["max_loss_x100"] == b["ask_x100"]        # commission is 0 here
+     assert x["max_loss_x100"] > x["loss_x100"]
+ 
+ 
+@@ -326,6 +326,8 @@ def test_the_edge_gate_asks_the_right_question(monkeypatch, tmp_path):
+     import predict.data as data_mod
+     monkeypatch.setattr(data_mod, "fetch_chain_slice", lambda *a, **k: CHAIN)
+ 
++    from predict import quality
++    monkeypatch.setattr(quality, "price_age_sec", lambda s, n=None: 5.0)
+     cfg = dict(CFG, commission_rt_x100=0.0)
+     t = ticket.build("^XSP", NOON, cfg=cfg)
+     assert t["tradable"] is True
+@@ -750,21 +752,20 @@ def _build_ticket_for_acct(tmp_path, monkeypatch, acct_size):
+ 
+ def test_ticket_shows_affordable_quantity(tmp_path, monkeypatch):
+     """A $200 account and a $165/ct premium: one contract, and the worst case
+-    ($175 = premium + friction) is 88% of the account. Both have to reach the
++    (ask plus commission) is 85% of the account. Both have to reach the
+     rendered line, because on an account this size the count IS the position
+     and the concentration IS the risk."""
+     from predict import ticket
+     t = _build_ticket_for_acct(tmp_path, monkeypatch, 200.0)
+     # limit_x100=165 is CENTS PER SHARE, so one contract costs $165; $200
+-    # affords exactly 1. max_loss_x100=175 is likewise per share, so the worst
+-    # case is $175 = 87.5% of $200 → 88.
++    # affords exactly 1. max_loss_x100 is the $170 ask, 85% of $200.
+     assert t["bid"]["limit_x100"] == 165
+-    assert t["exit"]["max_loss_x100"] == 175
++    assert t["exit"]["max_loss_x100"] == 170
+     assert t.get("qty_affordable") == 1
+-    assert t.get("max_loss_pct_of_account") == 88
++    assert t.get("max_loss_pct_of_account") == 85
+     line = ticket.ticket_line(t)
+     assert "1 contract" in line
+-    assert "88% of account" in line
++    assert "85% of account" in line
+ 
+ 
+ def test_ticket_scales_quantity_with_the_account(tmp_path, monkeypatch):
+diff --git a/tests/test_fix_spec.py b/tests/test_fix_spec.py
+new file mode 100644
+index 0000000..7b5db45
+--- /dev/null
++++ b/tests/test_fix_spec.py
+@@ -0,0 +1,310 @@
++"""One test per item of the fix spec (see CHANGES.md)."""
++import json
++from datetime import datetime, timedelta
++from zoneinfo import ZoneInfo
++
++import pytest
++
++from predict import (adaptive, analysis, atomicio, card, config, options, quality,
++                     scoring, session, settings, telegram, ticket, tuning, validate)
++
++ET = ZoneInfo("America/New_York")
++NOON = datetime(2026, 12, 28, 12, 10, tzinfo=ET)
++
++
++def rec(hm="09:30", spot=739.0, sigma=0.15, p=0.6, trigger="scheduled", point=739.5):
++    h, m = map(int, hm.split(":"))
++    c = datetime(2026, 12, 28, h, m, 20)
++    return {"symbol": "^XSP", "created_at": c.isoformat(), "trigger": trigger,
++            "horizon": {"target_et": (c + timedelta(minutes=30)).replace(tzinfo=ET).isoformat(),
++                        "trading_minutes_ahead": 30},
++            "snapshot_at_analysis": {"spot": spot, "sigma_pct": sigma},
++            "prediction": {"prob_up": p, "direction": "up", "point_prediction": point}}
++
++
++def grade(p=0.6, up=True, c="2026-12-28T10:00:05", tgt="2026-12-28T10:30:00-05:00", **k):
++    return {"symbol": "^XSP", "created_at": c, "target_et": tgt, "horizon_tmin": 30,
++            "prob_up": p, "spot_at_analysis": 740.0, "actual": 741.0 if up else 739.0,
++            "actual_method": "direct feed", "in_85": True, "point_error_pct": 0.1,
++            "naive_error_pct": 0.1, **k}
++
++
++@pytest.fixture
++def board(monkeypatch):
++    def run(last, recs):
++        monkeypatch.setattr(session, "annual_sigma_pct", lambda s: (10.0, "t"))
++        monkeypatch.setattr(session, "levels", lambda s, today=None: {"last": last, "prev_close": 743.1})
++        monkeypatch.setattr(session, "_today_records", lambda s: recs)
++        monkeypatch.setattr(session, "_slot_moves", lambda *a: {})
++        monkeypatch.setattr(adaptive, "summary", lambda s=None, t=None: {})
++        return {s["start"]: s for s in session.board("^XSP", NOON)["slots"]}
++    return run
++
++
++# --- P0-1, P1-3, P1-4
++def test_a_past_row_does_not_move_with_the_live_price(board):
++    recs = [rec()]
++    a, b = board(741.30, recs)["09:30"], board(750.00, recs)["09:30"]
++    assert a["band"] == b["band"]
++    assert sum(a["band"]) / 2 == pytest.approx(739.0, abs=0.01)
++
++
++def test_a_past_slot_without_a_forecast_is_missed_not_invented(board):
++    s = board(741.3, [rec()])["10:00"]
++    assert s["band"] is None and s["band_source"] == "not recorded"
++    assert s["missed"] == "no forecast was made"
++
++
++def test_an_unreadable_forecast_says_so(board):
++    bad = rec("10:00"); bad["prediction"] = None
++    assert "could not be read" in board(741.3, [bad])["10:00"]["missed"]
++
++
++def test_a_rerun_does_not_replace_the_slots_forecast(board):
++    again = rec("09:30", spot=745.0, trigger="manual"); again["created_at"] = "2026-12-28T09:45:00"
++    assert board(741.3, [rec(), again])["09:30"]["prediction"]["spot"] == 739.0
++
++
++# --- P0-2
++@pytest.mark.parametrize("t,ok", [("2026-12-25T16:00:00-05:00", False),
++                                  ("2026-12-24T13:00:00-05:00", True),
++                                  ("2026-12-24T14:00:00-05:00", False),
++                                  ("2026-12-26T12:00:00-05:00", False),
++                                  ("2026-12-28T16:00:00-05:00", True)])
++def test_only_open_market_targets_count(t, ok):
++    assert scoring.target_was_open(t) is ok
++
++
++def test_a_holiday_grade_leaves_the_record(monkeypatch):
++    cards = [grade(), grade(c="2026-12-25T10:00:00", tgt="2026-12-25T10:30:00-05:00")]
++    monkeypatch.setattr(scoring, "load_scorecard", lambda: cards)
++    assert scoring.horizon_record("^XSP")[0]["n"] == 1
++
++
++# --- P0-3
++def test_no_output_contradicts_itself():
++    for i in range(101):
++        for gap in (-1.0, 0.0, 1.0):
++            p = {"prob_up": i / 100, "point_prediction": 740 + gap, "direction": "up"}
++            validate.resolve_direction(p, 740.0)
++            assert p["point_prediction"] == 740 + gap          # never moved
++            if p["direction"] == "up":
++                assert p["prob_up"] >= 0.55 and gap >= 0
++            elif p["direction"] == "down":
++                assert p["prob_up"] <= 0.45 and gap <= 0
++            else:
++                assert p["direction"] == "none"
++
++
++def test_the_exact_case_from_the_page():
++    p = {"prob_up": 0.60, "point_prediction": 741.89, "direction": "up"}
++    flags = validate.resolve_direction(p, 741.95)
++    assert p["direction"] == "none" and p["direction_conflict"] and flags
++
++
++def test_a_contradiction_cannot_trade():
++    r = rec(p=0.9); r["prediction"]["direction_conflict"] = True
++    assert options.evaluate(r)["action"] == "SKIP"
++
++
++# --- P0-4
++def chain(rows, at=NOON):
++    return {"expiry": "2026-12-28", "fetched_at": at.isoformat(), "rows": rows, "source": "t"}
++
++
++CALL = {"side": "call", "strike": 741.0, "bid": 0.85, "ask": 0.87, "iv": 3.6}
++
++
++def test_market_iv_uses_the_trading_clock():
++    m = options.market_iv(chain([CALL]), 741.30, 741, "CALL", minutes=125)
++    assert m["iv_pct"] == pytest.approx(6.6, abs=0.2)
++
++
++def test_market_iv_takes_the_index_level_from_the_option_pair():
++    put = {"side": "put", "strike": 741.0, "bid": 0.55, "ask": 0.57}
++    late = options.market_iv(chain([CALL, put]), 745.0, 741, "CALL", minutes=125)
++    assert late["basis"] == "option quotes" and late["iv_pct"] == pytest.approx(6.6, abs=0.2)
++
++
++def test_app_vol_respects_the_time_covered():
++    assert analysis.annualize(0.5, 97.5) == pytest.approx(2 * analysis.annualize(0.5, 390), abs=0.02)
++
++
++# --- P0-5
++def test_max_loss_is_the_ask_plus_commission():
++    assert options.max_loss_usd(0.87, 130) == 88.30
++    assert options.max_loss_usd(None, 130) is None
++
++
++def test_the_page_and_telegram_show_contract_dollars():
++    t = {"symbol": "^XSP", "tradable": True, "reasons": [], "session_date": "2026-12-28",
++         "generated_at": NOON.isoformat(),
++         "direction": {"side": "CALL", "action": "CALL", "prob_up": .65},
++         "bid": {"action": "quote", "limit_x100": 86, "mid_x100": 86, "never_above_x100": 87,
++                 "spread_pct": 2, "strike": 741, "expiry": "2026-12-28", "quoted_at": None},
++         "exit": {"action": "plan", "limit_x100": 86, "tp_value_x100": 200, "cut_value_x100": 40,
++                  "take_profit": 745, "cut": 739, "out_by": "16:00", "profit_x100": 110,
++                  "loss_x100": 48, "max_loss_x100": 88, "friction_x100": 3, "reward_risk": 2,
++                  "breakeven_move": .1}}
++    msg = telegram.fmt_ticket(t)
++    assert "$88 per contract" in msg and "$0.88" not in msg
++    page = (config._ROOT / "src/predict/static/index.html").read_text()
++    assert "usdCt(x.max_loss_x100)" in page
++
++
++def test_no_live_ask_means_no_paper_trade(monkeypatch, tmp_path):
++    monkeypatch.setattr(options, "PAPER_FILE", tmp_path / "p.json")
++    monkeypatch.setattr(options, "_is_day", lambda r: True)
++    monkeypatch.setattr(options, "evaluate", lambda r, open_pos=None: {
++        "action": "CALL", "side": "CALL", "premium": 0.3, "chain": None, "cost_pct": 20})
++    assert options.maybe_open(rec()) is None
++
++
++# --- P1-5
++def test_paper_buys_at_the_ask_and_settles_on_the_strike(monkeypatch, tmp_path):
++    monkeypatch.setattr(options, "PAPER_FILE", tmp_path / "p.json")
++    monkeypatch.setattr(options, "_is_day", lambda r: True)
++    tgt = "2026-12-28T16:00:00-05:00"
++    monkeypatch.setattr(options, "evaluate", lambda r, open_pos=None: {
++        "action": "CALL", "side": "CALL", "strike": 742, "spot": 741.6, "premium": .3,
++        "cost_pct": 20, "target_et": tgt,
++        "chain": {"bid_x100": 80, "ask_x100": 90, "mid_x100": 85, "expiry": "2026-12-28"}})
++    pos = options.maybe_open(rec())
++    assert pos["premium"] == 0.90
++    monkeypatch.setattr(scoring, "actual_price_at", lambda s, t: (743.0, "direct feed"))
++    done = options.grade_open(datetime(2026, 12, 28, 16, 5, tzinfo=ET))
++    assert done[0]["settle"] == 1.0                       # 743 - 742, not 743 - 741.6
++    assert done[0]["pnl"] == pytest.approx(1.0 - 0.90 - 0.013, abs=0.006)
++    assert options.stats()["total_pnl_usd"] == pytest.approx(9, abs=1)
++
++
++# --- P0-6
++@pytest.fixture
++def ctl(monkeypatch, tmp_path):
++    monkeypatch.setattr(adaptive, "STATE", tmp_path / "a.json")
++    monkeypatch.setattr(tuning, "STATE", tmp_path / "t.json")
++
++
++def outcome(i, hit=False):
++    return {"symbol": "^XSP", "target_et": f"t{i}", "created_at": f"c{i}", "horizon_tmin": 30,
++            "in_85": hit, "spot_at_analysis": 740.0, "actual": 740.1, "_pred_sigma_pct": 0.2,
++            "_prob_up": 0.7, "residual_pct": 0.0}
++
++
++def test_the_same_outcome_counts_once(ctl):
++    adaptive.update(outcome(1)); before = adaptive.STATE.read_text()
++    assert "duplicate" in adaptive.update(outcome(1))
++    assert adaptive.STATE.read_text() == before
++
++
++def test_nothing_is_applied_before_fifty_then_five_percent_a_day(ctl):
++    close = datetime(2026, 12, 28, 16, 5, tzinfo=ET)
++    for i in range(49):
++        adaptive.update(outcome(i))
++    adaptive.roll_daily(close)
++    assert adaptive.get_band_scale("^XSP") == adaptive.get_sigma_scale("^XSP") == 1.0
++    adaptive.update(outcome(49))
++    nxt = close + timedelta(days=1)
++    adaptive.roll_daily(nxt.replace(hour=12))             # mid-session: no step
++    assert adaptive.get_sigma_scale("^XSP") == 1.0
++    adaptive.roll_daily(nxt); adaptive.roll_daily(nxt)    # twice, one step
++    assert adaptive.get_sigma_scale("^XSP") == pytest.approx(0.95)
++    assert adaptive.get_band_scale("^XSP") == pytest.approx(1.05)
++
++
++def test_horizons_learn_separately(ctl):
++    adaptive.update({**outcome(1), "horizon_tmin": 380})
++    assert adaptive.load_state("^XSP")["n_band"] == 0
++    assert adaptive.load_state("^XSP#DAY")["n_band"] == 1
++
++
++def test_a_downward_drift_is_detected(ctl):
++    for i in range(15):
++        adaptive.update({**outcome(i), "residual_pct": -0.35 - 0.05 * i})
++    assert adaptive.load_state("^XSP")["drift"]["triggers"] >= 1
++
++
++def test_the_learned_band_scale_reaches_the_band(ctl):
++    st = adaptive.load_state("^XSP"); st["n_band"] = 60; st["applied"]["band"] = 1.2
++    adaptive.save_state(st, "^XSP")
++    f = {"spot": 700.0, "horizon_sigma_pct": 1.0}
++    adaptive.apply_to_feats(f, "^XSP")
++    assert f["bands"]["eighty_five"][1] == pytest.approx(700 * (1 + 1.44 * 1.2 / 100), abs=.01)
++
++
++# --- P1-1, P1-2, P1-3
++def test_direction_uses_fifty_percent_as_a_fair_yardstick():
++    tiny = {**grade(), "actual": 740.01}
++    assert scoring.direction_call(tiny, (.55, .45)) is True
++    assert scoring.direction_call(grade(p=0.5), (.55, .45)) is None
++
++
++def test_horizons_are_not_pooled_and_reruns_not_counted(monkeypatch):
++    cards = [grade(c="2026-12-28T13:30:10"), grade(c="2026-12-28T13:45:42", up=False),
++             grade(c="2026-12-28T14:00:10", trigger="manual"),
++             grade(c="2026-12-28T09:45:00", tgt="2026-12-28T16:00:00-05:00", horizon_tmin=375)]
++    monkeypatch.setattr(scoring, "load_scorecard", lambda: cards)
++    rows = {r["horizon"]: r for r in scoring.horizon_record("^XSP")}
++    assert rows["intraday_short"]["n"] == 1 and rows["intraday_short"]["left_out"] == 2
++    assert rows["intraday"]["n"] == 1
++    assert all(r["label"] == "Not proven" for r in rows.values())
++
++
++def test_wilson_matches_the_review():
++    lo, hi = scoring.wilson(20, 35)
++    assert lo < 0.42 and hi > 0.70
++
++
++# --- P1-6
++def test_an_old_price_blocks_the_trade(monkeypatch):
++    import pandas as pd
++    bars = pd.DataFrame({"Close": [1.0]}, index=[NOON - timedelta(minutes=16)])
++    monkeypatch.setattr(quality, "effective_bars", lambda s: (bars, "native"))
++    assert quality.price_age_sec("^XSP", NOON) == 900
++    r = rec(p=0.8)
++    r["features"] = {"horizon_sigma_pct": 0.6, "spot": 741.0}
++    monkeypatch.setattr(ticket, "_day_record", lambda s, n: r)
++    monkeypatch.setattr(ticket, "_slot_consensus", lambda s, n: {})
++    monkeypatch.setattr(ticket, "_live_spot", lambda s, f, now=None: (741.0, "live"))
++    monkeypatch.setattr(options, "open_position", lambda s, n=None: None)
++    from predict import data
++    monkeypatch.setattr(data, "fetch_chain_slice", lambda s, p, b=None: chain([CALL]))
++    t = ticket.build("^XSP", now=NOON, cfg=settings.DEFAULTS["options"])
++    assert not t["tradable"] and any("price delayed" in x for x in t["reasons"])
++    fresh = pd.DataFrame({"Close": [1.0]}, index=[NOON - timedelta(seconds=80)])
++    monkeypatch.setattr(quality, "effective_bars", lambda s: (fresh, "native"))
++    t = ticket.build("^XSP", now=NOON, cfg=settings.DEFAULTS["options"])
++    assert t["tradable"], t["reasons"]
++    # P2: the card agrees with the ticket, and prices the ask
++    monkeypatch.setattr(session, "board", lambda s, n=None: {"expected_move_to_close": {"lo": 739, "hi": 743}})
++    c = card.build("^XSP", "day", NOON)
++    assert c["verdict"] == "PAPER CALL"
++    assert c["cost"]["cost_usd"] == 87.0 and c["cost"]["break_even"] == 741.87
++    assert c["cost"]["max_loss_usd"] == 88.3
++
++
++# --- Telegram switch
++def test_telegram_off_opens_no_connection(monkeypatch, tmp_path):
++    monkeypatch.setattr(settings, "SETTINGS_FILE", tmp_path / "s.json")
++    atomicio.write_json(tmp_path / "s.json", {"telegram": {"enabled": True, "bot_token": "x"}})
++    calls = []
++    def deny(*a, **k):
++        calls.append(a); raise OSError
++    monkeypatch.setattr(telegram.urllib.request, "urlopen", deny)
++    monkeypatch.setenv("TELEGRAM_ENABLED", "false")
++    assert telegram.send("hi", chat_id="1") is False
++    assert telegram.fetch_updates() == [] and telegram.discover_chats() == []
++    assert telegram.get_chat_info("123456", refresh=True) is None
++    assert calls == []
++    monkeypatch.setenv("TELEGRAM_ENABLED", "true")
++    telegram.send("hi", chat_id="1")
++    assert len(calls) == 1
++
++
++# --- P2
++def test_card_reasons_are_plain_and_not_repeated():
++    out = card.plain(["P(up) 0.51 sits in the coin-flip band (0.40–0.60) — no edge",
++                      "coin flip (P(up) 0.51 inside 0.40–0.60)",
++                      "move 0.14% < 0.15% cost floor"])
++    assert out == ["The forecast is too close to 50/50",
++                   "The expected move is too small to cover the costs"]
+diff --git a/tests/test_options.py b/tests/test_options.py
+index fc1c337..fd4b2d2 100644
+--- a/tests/test_options.py
++++ b/tests/test_options.py
+@@ -72,7 +72,24 @@ def _day(**kw):
+     """A record that IS the day — the only kind options.maybe_open will trade.
+     Verdict tests keep the 30-minute default, because the premium tenor and the
+     slot semantics they assert on are the slot's."""
+-    return _rec(day=True, **kw)
++    r = _rec(day=True, **kw)
++    return _quoted(r)
++
++
++def _quoted(r):
++    """Give the record a live quote at its model value. Paper trades need a
++    real ask, so a record without one can no longer open a position."""
++    snap = r["snapshot_at_analysis"]
++    k, m = round(snap["spot"]), r["horizon"]["trading_minutes_ahead"]
++    rows = []
++    for side in ("call", "put"):
++        # a little under model value, so the cost check passes
++        px = round(options.est_premium(snap["spot"], snap["sigma_pct"], m, side) * .85, 2)
++        rows.append({"side": side, "strike": float(k), "bid": round(px - .01, 2),
++                     "ask": px, "volume": 10})
++    r["chain_slice"] = {"expiry": r["horizon"]["target_et"][:10],
++                        "source": "test", "rows": rows}
++    return r
+ 
+ 
+ # ---------------------------------------------------------------- verdicts
+@@ -107,7 +124,7 @@ def test_coinflip_lean_follows_prob(settings_file):
+     # the message shows the PRICE OF OVERRIDING instead of a lean side
+     line = options.verdict_line(_rec(prob=0.45))
+     assert "lean" not in line.lower()
+-    assert "overriding" in line and "/ct at risk" in line
++    assert "overriding" in line and "no live ask" in line
+ 
+ 
+ def test_evaluate_skip_small_move(settings_file):
+@@ -281,7 +298,7 @@ def test_check_exits_stopped(settings_file, paper_file, monkeypatch):
+     c = closed[0]
+     assert c["exit_reason"] == "STOPPED"
+     assert c["mark"] < c["premium"]      # thesis gone: worth far less
+-    assert c["ret_pct"] < -50
++    assert c["ret_pct"] < -40       # no flat 20% friction on top of the ask any more
+ 
+ 
+ def test_check_exits_holds_between_levels(settings_file, paper_file, monkeypatch):
+@@ -830,7 +847,8 @@ def test_open_stores_the_chain_premium_not_the_model_one(settings_file,
+                                                          monkeypatch):
+     """The model premium prices a 30-minute tenor no chain sells — roughly 7x
+     below the real contract. Settling on it graded real money at risk against
+-    a notional, so avg_ret_pct measured nothing. The chain mid is the basis."""
++    a notional, so avg_ret_pct measured nothing. The ASK is the basis: that is
++    what a buyer pays."""
+     # sigma wide enough that the 1-sigma gain clears the real contract's cost,
+     # so the verdict is not SKIP and a position is actually opened
+     rec = _day(prob=0.65, sigma=1.20)
+@@ -841,7 +859,7 @@ def test_open_stores_the_chain_premium_not_the_model_one(settings_file,
+     pos = options.maybe_open(rec, "predictions/x.json")
+     assert pos is not None
+     assert pos["premium_source"] == "chain"
+-    assert abs(pos["premium"] - 2.075) < 1e-6      # (2.02+2.13)/2 per share
++    assert abs(pos["premium"] - 2.13) < 1e-6       # the ask, per share
+     # the tenor estimate is kept alongside for the chain-vs-model comparison,
+     # but it is no longer what the position is graded against
+     assert pos["model_premium"] == options.evaluate(rec)["premium"]
+@@ -849,11 +867,11 @@ def test_open_stores_the_chain_premium_not_the_model_one(settings_file,
+     assert pos["chain"]["mid_x100"] == 208
+ 
+ 
+-def test_open_falls_back_to_the_model_premium_without_a_chain(settings_file,
++def test_no_position_opens_without_a_live_ask(settings_file,
+                                                               paper_file):
+-    pos = options.maybe_open(_day(prob=0.65), "predictions/x.json")
+-    assert pos["premium_source"] == "model"
+-    assert pos["premium"] == pos["model_premium"]
++    rec = _day(prob=0.65)
++    del rec["chain_slice"]
++    assert options.maybe_open(rec, "predictions/x.json") is None
+ 
+ 
+ def test_open_does_not_duplicate_under_concurrent_writers(settings_file,
+@@ -1032,7 +1050,7 @@ def test_the_day_flag_is_the_one_the_trading_gate_uses(settings_file, paper_file
+     verdict printed as tradeable that cannot open a position is worse than no
+     verdict, because the trader acts on the print."""
+     for kw, want in ((dict(day=True), True), (dict(day=False), False)):
+-        rec = _rec(prob=0.62, **kw)
++        rec = _quoted(_rec(prob=0.62, **kw))
+         assert options.evaluate(rec)["is_day"] is want
+         opened = options.maybe_open(rec, "predictions/x.json") is not None
+         assert opened is want, f"day={want}: flag and gate disagree"
+@@ -1059,8 +1077,8 @@ def test_a_day_aimed_at_tomorrow_is_still_a_day_call(settings_file, paper_file):
+     that session — which is what ticket.session_of resolves to after the close.
+     Putting the created-date test in the predicate would have made the trading
+     gate reject exactly the records it exists to trade."""
+-    tonight = _rec(prob=0.68, day=True, created="2026-12-24T17:30:00",
+-                   target="2026-12-28T16:00:00-05:00", tmin=390)
++    tonight = _quoted(_rec(prob=0.68, day=True, created="2026-12-24T17:30:00",
++                           target="2026-12-28T16:00:00-05:00", tmin=390))
+     assert options.evaluate(tonight)["is_day"] is True
+     assert options.maybe_open(tonight, "predictions/tonight.json") is not None
+ 
+diff --git a/tests/test_prompt_day_spread.py b/tests/test_prompt_day_spread.py
+index b9ededa..8b276c5 100644
+--- a/tests/test_prompt_day_spread.py
++++ b/tests/test_prompt_day_spread.py
+@@ -18,11 +18,14 @@ import pytest
+ from predict import analyze as analyze_mod
+ from predict import scoring
+ 
++# real sessions only: a weekend target is not graded
++SESSIONS = ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04",
++            "2026-12-07", "2026-12-08"]
+ FIXED_FEATS = {"spot": 740.0, "sigma_pct": 0.5, "atr_pct": 0.4}
+ 
+ 
+ def entry(day, *, dirn="up", hit=True, method="direct feed"):
+-    return {"symbol": "^XSP", "target_et": f"{day}T16:00:00-05:00",
++    return {"symbol": "^XSP", "target_et": f"{day}T12:00:00-05:00",
+             "actual_method": method, "direction_hit": hit,
+             "actual_dir": dirn, "point_error_pct": 0.2,
+             "naive_error_pct": 0.2, "brier": 0.1, "in_85": True,
+@@ -92,7 +95,7 @@ def test_the_thin_hint_comes_before_the_ones_it_qualifies(monkeypatch):
+ 
+ 
+ def test_a_wide_spread_raises_no_thin_hint(monkeypatch):
+-    days = [f"2026-12-{d:02d}" for d in range(1, scoring.THIN_SAMPLE_DAYS + 1)]
++    days = SESSIONS[:scoring.THIN_SAMPLE_DAYS]
+     s = stats_for(days, monkeypatch)
+     assert s["days"] == scoring.THIN_SAMPLE_DAYS
+     assert not [h for h in s["correction_hints"] if "market day" in h]
+@@ -143,7 +146,7 @@ def test_the_prompt_names_no_spread_when_there_is_none(monkeypatch):
+ 
+ 
+ def test_a_wide_spread_still_reports_the_numbers(monkeypatch):
+-    days = [f"2026-12-{d:02d}" for d in range(1, 7)]
++    days = SESSIONS[:6]
+     s = stats_for(days, monkeypatch)
+     p = brief(s)
+     assert "over 6 market day(s)" in p
+diff --git a/tests/test_quality_bridge.py b/tests/test_quality_bridge.py
+index f6384fd..11258c5 100644
+--- a/tests/test_quality_bridge.py
++++ b/tests/test_quality_bridge.py
+@@ -127,6 +127,8 @@ def test_bridge_ratio_falls_back_to_daily_without_minute_bars(monkeypatch):
+ # ---------------------------------------------------------------- bridged price
+ 
+ def test_bridged_price_repairs_a_symbol_with_no_intraday_feed(monkeypatch):
++    # Dec 24 bars: without this the test failed whenever it ran in market hours
++    monkeypatch.setattr(quality, "_in_session", lambda when: False)
+     # THE index case: XSP has zero 1-min bars, SPY streams -> daily-basis bridge
+     _mock_minute(monkeypatch, {"^XSP": None, "SPY": _mb([738.0, 738.5])})
+     _mock_daily(monkeypatch, {
+@@ -189,6 +191,8 @@ def test_check_feed_flags_no_intraday_and_names_the_bridge(monkeypatch):
+ 
+ 
+ def test_full_quality_report_bridges_on_no_intraday(monkeypatch):
++    # Dec 24 bars: without this the test failed whenever it ran in market hours
++    monkeypatch.setattr(quality, "_in_session", lambda when: False)
+     _mock_minute(monkeypatch, {"^XSP": None, "SPY": _mb([738.0, 738.5])})
+     _mock_daily(monkeypatch, {
+         "^XSP": {"2026-12-24": 740.4}, "SPY": {"2026-12-24": 738.5},
+diff --git a/tests/test_reset_separation.py b/tests/test_reset_separation.py
+index 79da5d1..2b47761 100644
+--- a/tests/test_reset_separation.py
++++ b/tests/test_reset_separation.py
+@@ -19,7 +19,7 @@ import pytest
+ from predict import scoring
+ 
+ ET = ZoneInfo("America/New_York")
+-RESET_AT = "2026-12-24T19:49:38-05:00"
++RESET_AT = "2026-12-23T19:49:38-05:00"
+ 
+ 
+ OFF = "-05:00"   # score_record compares target_et against a tz-aware now;
+@@ -89,8 +89,8 @@ def test_a_pre_reset_prediction_is_not_fed_to_the_controller(pass_run):
+ 
+ 
+ def test_a_post_reset_prediction_is_fed_to_the_controller(pass_run):
+-    out = pass_run(rec("2026-12-25T12:14:36",
+-                       target="2026-12-25T16:00:00"))
++    out = pass_run(rec("2026-12-24T12:14:36",
++                       target="2026-12-24T13:00:00"))
+     assert out[0].get("pre_reset") is not True
+     assert len(pass_run.fed) == 1
+     assert out[0]["self_healing"] == {"learned": True}
+@@ -103,7 +103,7 @@ def test_an_approximate_grade_is_still_skipped_for_its_own_reason(pass_run,
+     from predict import scoring as sc
+     monkeypatch.setattr(sc, "actual_price_at",
+                         lambda sym, t: (737.84, "latest available (approximate)"))
+-    out = pass_run(rec("2026-12-25T12:14:36", target="2026-12-25T16:00:00"))
++    out = pass_run(rec("2026-12-24T12:14:36", target="2026-12-24T13:00:00"))
+     assert "approximate" in out[0]["self_healing"]["skipped"]
+     assert pass_run.fed == []
+ 
+@@ -118,17 +118,17 @@ def test_the_reset_still_stops_relearning_after_a_reset(pass_run):
+     """The separation must not undo the original fix. Records AFTER the epoch
+     are fed; the epoch itself is still honoured for everything before it."""
+     a = pass_run(rec("2026-12-23T12:14:36"),
+-                 rec("2026-12-25T09:00:00", target="2026-12-25T16:00:00"))
++                 rec("2026-12-24T09:00:00", target="2026-12-24T13:00:00"))
+     graded = {r["created_at"] for r in a}
+     assert "2026-12-23T12:14:36" in graded      # kept
+-    assert "2026-12-25T09:00:00" in graded      # kept and learned from
++    assert "2026-12-24T09:00:00" in graded      # kept and learned from
+     assert len(pass_run.fed) == 1               # but only one taught it
+ 
+ 
+ def test_with_no_reset_epoch_everything_is_fed(pass_run, monkeypatch):
+     from predict import adaptive
+     monkeypatch.setattr(adaptive, "reset_epoch", lambda sym: None)
+-    out = pass_run(rec("2026-12-20T12:14:36", target="2026-12-20T16:00:00"))
++    out = pass_run(rec("2026-12-21T12:14:36", target="2026-12-21T16:00:00"))
+     assert out[0].get("pre_reset") is not True
+     assert len(pass_run.fed) == 1
+ 
+@@ -160,7 +160,7 @@ def test_the_backfill_still_feeds_a_post_reset_entry(pass_run):
+     import json
+     from predict import config
+ 
+-    r = rec("2026-12-25T09:00:00", target="2026-12-25T16:00:00")
++    r = rec("2026-12-24T09:00:00", target="2026-12-24T13:00:00")
+     key_entry = {"symbol": "^XSP", "target_et": r["horizon"]["target_et"],
+                  "created_at": r["created_at"], "actual": 737.84,
+                  "actual_method": "direct feed", "direction_hit": True}
+diff --git a/tests/test_session.py b/tests/test_session.py
+index 8d9073c..aeaf5c4 100644
+--- a/tests/test_session.py
++++ b/tests/test_session.py
+@@ -168,7 +168,7 @@ def test_board_applies_adaptive_sigma(monkeypatch):
+     monkeypatch.setattr(session, "levels", lambda sym, today=None: {"prev_close": 731.0})
+     monkeypatch.setattr(quality, "minute_bars", lambda sym, period="1d": None)
+     monkeypatch.setattr(adaptive, "summary",
+-                        lambda sym=None: {"sigma_scale_applied": 0.8, "n_sigma": 5})
++                        lambda sym=None, tmin=None: {"sigma_scale_applied": 0.8, "n_sigma": 5})
+     b = session.board("^XSP", datetime(2026, 12, 24, 10, 0, tzinfo=ET))
+     assert b["day_sigma_pct"] == pytest.approx(10.08, abs=0.01)
+     assert "adaptive" in b["sigma_source"]
+diff --git a/tests/test_session_plan.py b/tests/test_session_plan.py
+index 5a42595..0dfae5e 100644
+--- a/tests/test_session_plan.py
++++ b/tests/test_session_plan.py
+@@ -103,7 +103,7 @@ def board_stub(monkeypatch):
+         "prev_close": 737.8, "last": 741.5, "vwap": 740.2, "open": 739.5})
+     monkeypatch.setattr(session, "_today_records", lambda sym: [REC_0930, REC_1000])
+     monkeypatch.setattr(quality, "minute_bars", lambda sym, period="1d": None)
+-    monkeypatch.setattr(adaptive, "summary", lambda sym=None: {})
++    monkeypatch.setattr(adaptive, "summary", lambda sym=None, t=None: {})
+ 
+ 
+ def test_board_fills_future_slots_with_plans_not_verdicts(board_stub):
+@@ -116,7 +116,9 @@ def test_board_fills_future_slots_with_plans_not_verdicts(board_stub):
+     later = by_start["10:30"]
+     assert later.get("plan") and not later.get("prediction")
+     pl = later["plan"]
+-    assert pl["lean"] == "up" and "VWAP 740.2" in pl["trigger"]
++    # price is above VWAP but the drift points down: the arrow is withheld
++    assert pl["lean"] is None and pl["structure"] == "up"
++    assert "VWAP 740.2" in pl["trigger"]
+     assert pl["drift_pts"] == -0.2            # latest run: 741.0 - 741.2
+     assert pl["as_of"] == "10:01"
+     assert pl["p_up_if_persists"] < 0.5       # negative drift scenario
+@@ -167,6 +169,8 @@ def test_board_slots_carry_band_and_usd(board_stub):
+     b = session.board("^XSP", NOW_1005)
+     bands = set()
+     for s in b["slots"]:
++        if s["status"] == "done" or s["band_source"] == "issued":
++            continue                                # frozen: see test_fix_spec
+         lo, hi = s["band"]
+         assert lo < 741.5 < hi                      # anchored on last
+         assert s["usd_band"] == round(s["sigma_pts"] * 100)
+@@ -273,10 +277,10 @@ def plan_stub(monkeypatch, tmp_path):
+     monkeypatch.setattr(feat_mod, "compute_features", lambda data, hz: dict(FIXED_FEATS))
+     monkeypatch.setattr(signals, "enrich", lambda s, f, h: {})
+     monkeypatch.setattr(adaptive, "apply_to_feats", lambda f, s: {})
+-    monkeypatch.setattr(adaptive, "apply_to_prediction", lambda p, s: p)
+-    monkeypatch.setattr(adaptive, "summary", lambda s=None: {})
++    monkeypatch.setattr(adaptive, "apply_to_prediction", lambda p, s, t=None: p)
++    monkeypatch.setattr(adaptive, "summary", lambda s=None, t=None: {})
+     monkeypatch.setattr(scoring, "score_all", lambda: None)
+-    monkeypatch.setattr(scoring, "calibration_stats", lambda: {})
++    monkeypatch.setattr(scoring, "calibration_stats", lambda **k: {})
+     monkeypatch.setattr(scoring, "bias_correction", lambda s, t: None)
+     monkeypatch.setattr(validate, "validate", lambda parsed, feats: (parsed, []))
+     monkeypatch.setattr(telegram, "notify_prediction", lambda rec, fname: None)
+diff --git a/tests/test_settings.py b/tests/test_settings.py
+index 1dae174..6c7cc22 100644
+--- a/tests/test_settings.py
++++ b/tests/test_settings.py
+@@ -107,7 +107,7 @@ def test_reset_wipes_learned_state(tmp_path, monkeypatch):
+     monkeypatch.setattr(adaptive, "STATE", tmp_path / "adaptive_state.json")
+     for _ in range(2):
+         adaptive.update({"symbol": "^XSP", "in_85": False, "residual_pct": 0.8})
+-    assert adaptive.get_band_scale("^XSP") > 1.0
++    assert adaptive.load_state("^XSP")["band_scale"] > 1.0
+     s = adaptive.reset("^XSP")
+     assert s["n_updates"] == 0
+     assert adaptive.get_band_scale("^XSP") == pytest.approx(1.0)
+diff --git a/tests/test_signals.py b/tests/test_signals.py
+index 2d250f0..c4b1eb1 100644
+--- a/tests/test_signals.py
++++ b/tests/test_signals.py
+@@ -191,20 +191,20 @@ def test_bias_correction_needs_samples(fake_scorecard):
+ 
+ def test_bias_correction_computes_mean(fake_scorecard):
+     fake_scorecard([{"symbol": "^XSP", "residual_pct": r, "horizon_tmin": 200}
+-                    for r in (0.2, -0.1, 0.3, 0.0, 0.1)])
++                    for r in (0.2, -0.1, 0.3, 0.0, 0.1) * 10])
+     bias, n = scoring.bias_correction("^XSP", 200)
+-    assert n == 5
++    assert n == 50
+     assert bias == pytest.approx(0.1)  # mean of residuals
+ 
+ 
+ def test_bias_correction_buckets_by_horizon(fake_scorecard):
+     fake_scorecard([{"symbol": "^XSP", "residual_pct": 0.5, "horizon_tmin": 20}]  # short bucket
+-                   + [{"symbol": "^XSP", "residual_pct": -0.3, "horizon_tmin": 1500} for _ in range(6)])
+-    # short bucket has 1 sample -> None; weekly bucket (<=1950 min) has 6 -> -0.3
++                   + [{"symbol": "^XSP", "residual_pct": -0.3, "horizon_tmin": 1500} for _ in range(60)])
++    # short bucket has 1 sample -> None; weekly bucket (<=1950 min) has 60 -> -0.3
+     assert scoring.bias_correction("^XSP", 20) is None
+     bias, n = scoring.bias_correction("^XSP", 1500)
+     assert bias == pytest.approx(-0.3)
+-    assert n == 6
++    assert n == 60
+ 
+ 
+ def test_bias_correction_symbol_isolated(fake_scorecard):
+diff --git a/tests/test_trade_ticket.py b/tests/test_trade_ticket.py
+index 79b24c8..2c1c0f3 100644
+--- a/tests/test_trade_ticket.py
++++ b/tests/test_trade_ticket.py
+@@ -258,7 +258,7 @@ def test_skip_message_prices_the_override_not_a_lean(settings_file, paper_file):
+     assert "SKIP" in msg
+     # word-boundary: "validator clean" contains the substring "lean"
+     assert not re.search(r"\blean\b", msg.lower())   # refinement 1
+-    assert "overriding" in msg and "/ct at risk" in msg   # refinement 3
++    assert "overriding" in msg and "no live ask" in msg   # refinement 3
+     assert "gate ✗" in msg                       # failed gates named, one per line
+     assert "tradeable" not in msg               # tag never rides a SKIP
+     assert "coin flip — no directional edge" in msg
+diff --git a/tests/test_tuning.py b/tests/test_tuning.py
+index b6456a9..586b63d 100644
+--- a/tests/test_tuning.py
++++ b/tests/test_tuning.py
+@@ -9,6 +9,16 @@ import pytest
+ from predict import scoring, stability, tuning
+ 
+ 
++@pytest.fixture(autouse=True)
++def _controller_maths(monkeypatch):
++    """These tests are about the controller's maths, so the 50-sample minimum,
++    the smaller step and the one-move-a-day cap are lifted here. The caps have
++    their own tests in test_fix_spec.py."""
++    monkeypatch.setattr(tuning, "MIN_N", 8)
++    monkeypatch.setattr(tuning, "STEP", 0.08)
++    monkeypatch.setattr(tuning, "ONE_MOVE_A_DAY", False)
++
++
+ @pytest.fixture
+ def tuning_file(tmp_path, monkeypatch):
+     p = tmp_path / "tuning_state.json"
+diff --git a/tests/test_verdict_grading.py b/tests/test_verdict_grading.py
+index 189e9e3..54bcf8b 100644
+--- a/tests/test_verdict_grading.py
++++ b/tests/test_verdict_grading.py
+@@ -172,10 +172,15 @@ def test_a_grade_under_a_since_changed_threshold_is_counted_not_pooled(monkeypat
+     assert v["_stale"] == 1
+ 
+ 
++# fifteen real sessions; the old list included weekends, which are not graded
++WEEKDAYS = [f"2020-02-{d:02d}" for d in
++            (3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 18, 19, 20, 21, 24)]
++
++
+ def test_the_day_count_is_reported_beside_n_so_one_trending_day_is_visible(monkeypatch):
+     # 15 verdicts on one day is not a sample of 15; the 2026-12-28 sweep was
+     # fooled by exactly that, so the number that matters travels with n
+-    e = [entry("CALL", True, day=f"2020-01-{d:02d}") for d in range(1, 16)]
++    e = [entry("CALL", True, day=d) for d in WEEKDAYS]
+     v = stats_with(e, monkeypatch)["verdict"]
+     assert v["CALL"]["n"] == 15
+     assert v["CALL"]["days"] == 15
+@@ -303,10 +308,10 @@ def test_a_backfilled_verdict_reaches_the_stats(pass_run, monkeypatch):
+     from predict import options
+     monkeypatch.setattr(options, "_cfg",
+                         lambda: {"call_min_prob": 0.60, "put_max_prob": 0.40})
+-    pairs = [(pred_rec(0.85, created=f"2026-12-2{3+i}T12:00:00",
+-                       target=f"2026-12-2{3+i}T16:00:00-05:00"),
+-              old_entry(created=f"2026-12-2{3+i}T12:00:00",
+-                        target=f"2026-12-2{3+i}T16:00:00-05:00"))
++    pairs = [(pred_rec(0.85, created=f"2026-12-2{1+i}T12:00:00",
++                       target=f"2026-12-2{1+i}T16:00:00-05:00"),
++              old_entry(created=f"2026-12-2{1+i}T12:00:00",
++                        target=f"2026-12-2{1+i}T16:00:00-05:00"))
+              for i in range(3)]
+     pass_run(pairs, None)
+     v = scoring.calibration_stats()["verdict"]

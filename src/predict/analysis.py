@@ -70,14 +70,17 @@ EVIDENCE = [
 ]
 
 
-def annualize(sigma_pct: float | None) -> float | None:
+def annualize(sigma_pct: float | None, minutes: float | None = None) -> float | None:
     """A horizon sigma in percent, restated annually so it can sit beside the
     market's quoted IV. Both are percent-per-sqrt(year); without this the app's
     number and the exchange's number are not comparable and a gap between them
     would be meaningless."""
     if sigma_pct is None:
         return None
-    return round(float(sigma_pct) * (TRADING_DAYS ** 0.5), 2)
+    # A "close" read made at 11:22 covers 278 minutes, not a full 390. Scaling
+    # it as a whole day understated the app's own vol.
+    days = float(minutes) / 390.0 if minutes else 1.0
+    return round(float(sigma_pct) * ((TRADING_DAYS / days) ** 0.5), 2)
 
 
 def _side_charge(row: dict, spot: float | None, sigma_pct: float | None,
@@ -163,7 +166,12 @@ def build(symbol: str) -> dict:
             if not cands or not spot:
                 return None
             row = min(cands, key=lambda r: abs(float(r["strike"]) - float(spot)))
-            return _side_charge(row, spot, sigma_pct, cost_pct, side)
+            out = _side_charge(row, spot, sigma_pct, cost_pct, side)
+            if out:
+                m = options_mod.market_iv(chain, spot, row["strike"], side)
+                out["market_iv_pct"] = m["iv_pct"] if m else None
+                out["iv_basis"] = m
+            return out
 
         charge = {"expiry": chain.get("expiry"),
                   "spot_ref": chain.get("spot_ref"),
@@ -173,7 +181,7 @@ def build(symbol: str) -> dict:
         if charge["CALL"] is None and charge["PUT"] is None:
             charge = None
 
-    app_vol = annualize(sigma_pct)
+    app_vol = annualize(sigma_pct, tk.get("sigma_minutes"))
     vol = {"app_annualized_pct": app_vol, "gap_pp": None, "note": None,
            "sides": {}}
     if charge:

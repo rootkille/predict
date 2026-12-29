@@ -127,6 +127,8 @@ def test_bridge_ratio_falls_back_to_daily_without_minute_bars(monkeypatch):
 # ---------------------------------------------------------------- bridged price
 
 def test_bridged_price_repairs_a_symbol_with_no_intraday_feed(monkeypatch):
+    # Dec 24 bars: without this the test failed whenever it ran in market hours
+    monkeypatch.setattr(quality, "_in_session", lambda when: False)
     # THE index case: XSP has zero 1-min bars, SPY streams -> daily-basis bridge
     _mock_minute(monkeypatch, {"^XSP": None, "SPY": _mb([738.0, 738.5])})
     _mock_daily(monkeypatch, {
@@ -189,6 +191,8 @@ def test_check_feed_flags_no_intraday_and_names_the_bridge(monkeypatch):
 
 
 def test_full_quality_report_bridges_on_no_intraday(monkeypatch):
+    # Dec 24 bars: without this the test failed whenever it ran in market hours
+    monkeypatch.setattr(quality, "_in_session", lambda when: False)
     _mock_minute(monkeypatch, {"^XSP": None, "SPY": _mb([738.0, 738.5])})
     _mock_daily(monkeypatch, {
         "^XSP": {"2026-12-24": 740.4}, "SPY": {"2026-12-24": 738.5},

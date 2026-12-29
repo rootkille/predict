@@ -107,7 +107,7 @@ def test_reset_wipes_learned_state(tmp_path, monkeypatch):
     monkeypatch.setattr(adaptive, "STATE", tmp_path / "adaptive_state.json")
     for _ in range(2):
         adaptive.update({"symbol": "^XSP", "in_85": False, "residual_pct": 0.8})
-    assert adaptive.get_band_scale("^XSP") > 1.0
+    assert adaptive.load_state("^XSP")["band_scale"] > 1.0
     s = adaptive.reset("^XSP")
     assert s["n_updates"] == 0
     assert adaptive.get_band_scale("^XSP") == pytest.approx(1.0)

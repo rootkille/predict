@@ -153,6 +153,68 @@ def _solve_iv(target: float, spot: float, strike: float, t_years: float,
     return (lo + hi) / 2.0
 
 
+def session_minutes_to_expiry(expiry: str | None, now: datetime | None = None) -> float | None:
+    """Trading minutes from now to the expiry day's close."""
+    from . import features
+    now = now or datetime.now(ET)
+    try:
+        d = datetime.strptime(str(expiry), "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    end = features._session_bounds(d)[1]
+    m = features._trading_minutes_between(now, end)
+    return m if m > 0 else None
+
+
+def market_iv(chain: dict | None, spot: float | None, strike, side: str,
+              now: datetime | None = None, minutes: float | None = None,
+              r: float = 0.0) -> dict | None:
+    """The vol the market is charging, on the same clock as the app's own vol:
+    TRADING minutes over 252 x 390. The chain's own IV column is not used; it
+    read 3.6% beside a price that works out to 6.6%.
+
+    When the call AND put are quoted at the strike, call - put + strike gives
+    the index level the option quotes themselves imply. Using it removes the
+    mismatch between a delayed chain and a live index price."""
+    if not chain or strike is None:
+        return None
+    asof = now
+    try:
+        asof = asof or datetime.fromisoformat(chain["fetched_at"]).astimezone(ET)
+    except Exception:
+        asof = datetime.now(ET)
+    mins = minutes if minutes is not None else session_minutes_to_expiry(
+        chain.get("expiry"), asof)
+    if not mins:
+        return None
+    mids = {}
+    for q in chain.get("rows") or []:
+        if abs(float(q.get("strike") or 0) - float(strike)) < 0.01 \
+                and q.get("bid") and q.get("ask"):
+            mids[q["side"]] = (float(q["bid"]) + float(q["ask"])) / 2.0
+    side = side.lower()
+    if side not in mids:
+        return None
+    level, basis = spot, "index price"
+    if "call" in mids and "put" in mids:
+        level, basis = mids["call"] - mids["put"] + float(strike), "option quotes"
+    if not level:
+        return None
+    iv = _solve_iv(mids[side], level, float(strike),
+                   mins / (MINUTES_PER_SESSION * SESSIONS_PER_YEAR), r, side)
+    if iv is None:
+        return None
+    return {"iv_pct": round(iv * 100, 2), "minutes": round(mins, 1),
+            "level": round(level, 2), "basis": basis}
+
+
+def max_loss_usd(ask, commission_cents: float, contracts: int = 1) -> float | None:
+    """The most a long option can lose: the ask, times 100, plus commission."""
+    if not ask:
+        return None
+    return round((float(ask) * 100.0 + float(commission_cents) / 100.0) * contracts, 2)
+
+
 def _bsm_delta(side: str, spot: float, strike: float, t_years: float,
                sigma_annual: float, r: float) -> float | None:
     """BSM delta (signed: puts negative). None on inputs BSM cannot price."""
@@ -409,6 +471,9 @@ def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
     side = "call"
 
     # 1) direction: prob band
+    if pred.get("direction_conflict"):
+        reasons.append("the probability and the price target point opposite "
+                       "ways — no direction")
     if prob >= cfg["call_min_prob"]:
         side = "call"
     elif prob <= cfg["put_max_prob"]:
@@ -634,7 +699,12 @@ def evaluate(rec: dict, open_pos: dict | None = None) -> dict | None:
         "chain": chain,                     # real bid/ask at the chosen strike
         "bid_line": bid_line,                # renderer-ready limit instruction
         "real_check": real_check,            # 1σ gain vs real-contract cost
+        # a MODEL value, for grading only. The money at risk is max_loss_usd,
+        # which exists only when there is a live ask.
         "override_cost_x100": override_cost_x100,
+        "max_loss_usd": (max_loss_usd(chain["ask_x100"] / 100.0,
+                                      cfg.get("commission_rt_x100") or 0)
+                         if chain else None),
         "budget": budget,                    # in-budget overlay (chain-gated)
     }
 
@@ -690,7 +760,11 @@ def verdict_line(rec: dict, with_header: bool = True) -> str:
             out.append(f"gate ~ {_h(w)}")
         oc = sig.get("override_cost_x100")
         if oc:
-            out.append(f"overriding the SKIP: ${oc}/ct at risk (model prem basis)")
+            ml = sig.get("max_loss_usd")
+            out.append(f"overriding the SKIP: max loss ${ml:.0f}/ct (live ask + commission)"
+                       if ml else
+                       f"overriding the SKIP: no live ask, so the cost is unknown "
+                       f"(model value ${oc}/ct)")
         return "\n".join(out)
     emoji = "📈" if sig["action"] == "CALL" else "📉"
     # premium: REAL bid/ask from the chain slice when it reached the record
@@ -860,11 +934,10 @@ def _entry_basis(sig: dict) -> tuple[float, str, dict | None]:
     is kept alongside as `model_premium` for the tenor comparison.
     """
     ch = sig.get("chain")
-    if ch and (ch.get("mid") or ch.get("mid_x100")):
-        basis = ch.get("mid")
-        if basis is None:                     # older record without the field
-            basis = round(ch["mid_x100"] / 100.0, 4)
-        return (float(basis), "chain", ch)
+    if ch and ch.get("ask_x100"):
+        # You buy at the ask. Booking the mid gave every paper trade half the
+        # spread for free.
+        return (round(ch["ask_x100"] / 100.0, 4), "chain", ch)
     prem = sig.get("premium") or 0.0
     return (prem, "model", None)
 
@@ -894,10 +967,24 @@ def maybe_open(rec: dict, file_path=None) -> dict | None:
             return None
         sig = evaluate(rec, open_pos=_open_position(rec.get("symbol")))
         if (not sig or sig["action"] == "SKIP" or sig.get("hold_since")
-                or not (sig.get("premium") or (sig.get("chain") or {}).get("mid_x100"))):
+                or not (sig.get("chain") or {}).get("ask_x100")):
+            return None      # no live ask, no trade — not even on paper
+        # Nor on a quote nobody could fill: the market has to be open, and the
+        # contract still alive at the target. A forecast run at 16:07 had
+        # "bought" an option that expired at 16:00.
+        made_at = datetime.fromisoformat(rec["created_at"])
+        mins = made_at.hour * 60 + made_at.minute
+        if (not config.is_trading_day(made_at.date())
+                or not config.MARKET_OPEN_MIN <= mins < config.session_close_min(made_at.date())
+                or str(sig["chain"].get("expiry") or "") < str(sig.get("target_et"))[:10]):
             return None
         key = (rec.get("symbol"), sig.get("target_et"), rec.get("created_at"))
         basis, basis_src, ch = _entry_basis(sig)
+        # The spread is already paid by buying at the ask, so the only other
+        # cost is commission, as a percent of premium. The flat 20% allowance
+        # on top would charge the spread twice.
+        comm = float(_cfg().get("commission_rt_x100") or 0) / 10000.0
+        cost_pct = round(comm / basis * 100.0, 3) if basis else 0.0
         made: list[dict] = []
 
         def _append(state: dict) -> dict:
@@ -916,7 +1003,7 @@ def maybe_open(rec: dict, file_path=None) -> dict | None:
                 "premium": basis,
                 "premium_source": basis_src,
                 "model_premium": sig.get("premium"),
-                "cost_pct": sig["cost_pct"],
+                "cost_pct": cost_pct,
                 "target_et": sig.get("target_et"),
                 "created_at": rec.get("created_at"),
                 "record": str(file_path) if file_path else None,
@@ -1006,6 +1093,11 @@ def grade_open(now: datetime | None = None) -> list[dict]:
             # the move on the side we bet, or nothing. abs(move) is only the
             # payoff because `hit` has already discarded the wrong side.
             settle = abs(move) if hit else 0.0
+            if pos.get("premium_source") == "chain" and pos.get("strike"):
+                # A real contract settles against its STRIKE, not against the
+                # index level at entry.
+                k_ = float(pos["strike"])
+                settle = max(actual - k_ if pos["side"] == "CALL" else k_ - actual, 0.0)
             outlay = prem * (1 + (pos.get("cost_pct") or 0) / 100.0)
             pnl = settle - outlay
             pos.update({
@@ -1134,7 +1226,9 @@ def check_exits(now: datetime | None = None) -> list[dict]:
             # allowance grade_open charges once at hold-to-expiry.
             c = (pos.get("cost_pct") or 0) / 200.0
             outlay = prem * (1 + c)
-            proceeds = mark * (1 - c)
+            ch_ = pos.get("chain") or {}
+            half = ((ch_.get("ask_x100") or 0) - (ch_.get("bid_x100") or 0)) / 200.0
+            proceeds = max(mark - half, 0.0) * (1 - c)   # sell at the bid
             pnl = proceeds - outlay
             pos.update({
                 "status": "closed",
@@ -1177,6 +1271,9 @@ def stats() -> dict:
             "avg_ret_pct": round(sum(p["ret_pct"] for p in closed) / len(closed), 1)
                            if closed else None,
             "total_pnl": round(sum(p["pnl"] for p in closed), 2) if closed else None,
+            # dollars for one contract each, after spread and commission
+            "total_pnl_usd": round(sum(p["pnl"] for p in closed) * 100, 2) if closed else None,
+            "days": len({str(p.get("target_et"))[:10] for p in closed}),
             "min_sample": 30,
             "note": "edge net of costs — real money only after n>=30 with "
                     "avg_ret_pct > 0",

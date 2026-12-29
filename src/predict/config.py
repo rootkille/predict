@@ -34,6 +34,10 @@ ACCOUNT_SIZE = float(os.environ.get("ACCOUNT_SIZE", "200.0"))
 OMLX_BASE_URL = os.environ.get("OMLX_BASE_URL", "http://localhost:18000/v1")
 OMLX_API_KEY = os.environ.get("OMLX_API_KEY", "omlx")
 OMLX_MODEL = os.environ.get("OMLX_MODEL", "")  # empty = auto-detect from /v1/models
+# "false" asks the server to skip the model's thinking phase. Some reasoning
+# models spend the whole token budget thinking and never answer. Empty = the
+# model's own default.
+OMLX_THINKING = os.environ.get("OMLX_THINKING", "").strip().lower()
 OMLX_TIMEOUT = int(os.environ.get("OMLX_TIMEOUT", "600"))
 
 # Audit mode: force greedy decoding (temperature 0) + a fixed seed so an

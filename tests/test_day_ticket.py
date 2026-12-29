@@ -222,12 +222,12 @@ def test_no_sigma_means_no_invented_levels():
     assert any("invented" in r for r in x["reasons"])
 
 
-def test_the_worst_case_is_the_premium_plus_friction():
+def test_the_worst_case_is_the_ask_plus_commission():
     """Not the cut level. A gap through the stop loses the whole contract,
     and a ticket that only prices the cut is lying about the risk."""
     b = ticket.bid("CALL", CHAIN, 740.0, CFG, 0.50)
     x = ticket.exit_plan("CALL", 740.0, 0.50, b, CFG, NOON)
-    assert x["max_loss_x100"] == x["limit_x100"] + x["friction_x100"]
+    assert x["max_loss_x100"] == b["ask_x100"]        # commission is 0 here
     assert x["max_loss_x100"] > x["loss_x100"]
 
 
@@ -326,6 +326,8 @@ def test_the_edge_gate_asks_the_right_question(monkeypatch, tmp_path):
     import predict.data as data_mod
     monkeypatch.setattr(data_mod, "fetch_chain_slice", lambda *a, **k: CHAIN)
 
+    from predict import quality
+    monkeypatch.setattr(quality, "price_age_sec", lambda s, n=None: 5.0)
     cfg = dict(CFG, commission_rt_x100=0.0)
     t = ticket.build("^XSP", NOON, cfg=cfg)
     assert t["tradable"] is True
@@ -750,21 +752,20 @@ def _build_ticket_for_acct(tmp_path, monkeypatch, acct_size):
 
 def test_ticket_shows_affordable_quantity(tmp_path, monkeypatch):
     """A $200 account and a $165/ct premium: one contract, and the worst case
-    ($175 = premium + friction) is 88% of the account. Both have to reach the
+    (ask plus commission) is 85% of the account. Both have to reach the
     rendered line, because on an account this size the count IS the position
     and the concentration IS the risk."""
     from predict import ticket
     t = _build_ticket_for_acct(tmp_path, monkeypatch, 200.0)
     # limit_x100=165 is CENTS PER SHARE, so one contract costs $165; $200
-    # affords exactly 1. max_loss_x100=175 is likewise per share, so the worst
-    # case is $175 = 87.5% of $200 → 88.
+    # affords exactly 1. max_loss_x100 is the $170 ask, 85% of $200.
     assert t["bid"]["limit_x100"] == 165
-    assert t["exit"]["max_loss_x100"] == 175
+    assert t["exit"]["max_loss_x100"] == 170
     assert t.get("qty_affordable") == 1
-    assert t.get("max_loss_pct_of_account") == 88
+    assert t.get("max_loss_pct_of_account") == 85
     line = ticket.ticket_line(t)
     assert "1 contract" in line
-    assert "88% of account" in line
+    assert "85% of account" in line
 
 
 def test_ticket_scales_quantity_with_the_account(tmp_path, monkeypatch):

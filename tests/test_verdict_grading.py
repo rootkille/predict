@@ -172,10 +172,15 @@ def test_a_grade_under_a_since_changed_threshold_is_counted_not_pooled(monkeypat
     assert v["_stale"] == 1
 
 
+# fifteen real sessions; the old list included weekends, which are not graded
+WEEKDAYS = [f"2020-02-{d:02d}" for d in
+            (3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 18, 19, 20, 21, 24)]
+
+
 def test_the_day_count_is_reported_beside_n_so_one_trending_day_is_visible(monkeypatch):
     # 15 verdicts on one day is not a sample of 15; the 2026-12-28 sweep was
     # fooled by exactly that, so the number that matters travels with n
-    e = [entry("CALL", True, day=f"2020-01-{d:02d}") for d in range(1, 16)]
+    e = [entry("CALL", True, day=d) for d in WEEKDAYS]
     v = stats_with(e, monkeypatch)["verdict"]
     assert v["CALL"]["n"] == 15
     assert v["CALL"]["days"] == 15
@@ -303,10 +308,10 @@ def test_a_backfilled_verdict_reaches_the_stats(pass_run, monkeypatch):
     from predict import options
     monkeypatch.setattr(options, "_cfg",
                         lambda: {"call_min_prob": 0.60, "put_max_prob": 0.40})
-    pairs = [(pred_rec(0.85, created=f"2026-12-2{3+i}T12:00:00",
-                       target=f"2026-12-2{3+i}T16:00:00-05:00"),
-              old_entry(created=f"2026-12-2{3+i}T12:00:00",
-                        target=f"2026-12-2{3+i}T16:00:00-05:00"))
+    pairs = [(pred_rec(0.85, created=f"2026-12-2{1+i}T12:00:00",
+                       target=f"2026-12-2{1+i}T16:00:00-05:00"),
+              old_entry(created=f"2026-12-2{1+i}T12:00:00",
+                        target=f"2026-12-2{1+i}T16:00:00-05:00"))
              for i in range(3)]
     pass_run(pairs, None)
     v = scoring.calibration_stats()["verdict"]

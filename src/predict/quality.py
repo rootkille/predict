@@ -317,3 +317,18 @@ def full_quality_report(symbol: str) -> dict:
         report["bridged_now_price"] = price
         report["bridge_method"] = method
     return report
+
+
+def price_age_sec(symbol: str, now: datetime | None = None) -> float | None:
+    """Age of the freshest price in use, native or bridged.
+
+    A 1-minute bar is stamped with its START, and its close is up to a minute
+    newer, so the age counts from the bar's end."""
+    now = now or datetime.now(ET)
+    try:
+        h, _src = effective_bars(symbol)
+        if h is None or h.empty:
+            return None
+        return round(max((now - h.index[-1]).total_seconds() - 60.0, 0.0), 1)
+    except Exception:
+        return None

@@ -214,7 +214,9 @@
   .decision tr:last-child td { border-bottom: none; }
   .decision td.k { color: var(--faint); width: 110px; white-space: nowrap; font-size: 11px; text-transform: uppercase; letter-spacing: .05em; padding-top: 6px; }
   .decision .hint { color: var(--muted); }
-  .sboard { padding: 13px 16px; }
+  .sboard { padding: 13px 16px; overflow-x: auto; }
+  .tab-panel { overflow-x: auto; }
+  .grid > *, .stack > * { min-width: 0; }
   .sboard .hd { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; margin-bottom: 8px; }
   .sboard .hd .t { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--faint); }
   .sboard .hd .score { margin-left: auto; font-size: 12px; font-weight: 700; }
@@ -461,6 +463,39 @@
     font-size: 10.5px; }
   .ticket-open .same { color: var(--amber); }
   .ticket-open .flip { color: var(--red); }
+  .bcard { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 18px 20px 20px; margin-bottom: 14px; }
+  @media (min-width: 900px) { #bc-body.ready { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 0 36px; align-items: start; } }
+  .bc-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .bc-tabs { display: flex; gap: 6px; flex-wrap: wrap; }
+  .bc-tabs button { background: transparent; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 12px; font: inherit; font-size: 13.5px; cursor: pointer; }
+  .bc-tabs button.active { color: var(--text); border-color: var(--accent); }
+  .bc-verdict { font-size: 34px; font-weight: 750; letter-spacing: -.02em; margin-top: 16px; line-height: 1.15; }
+  .bc-verdict.wait { color: var(--amber); } .bc-verdict.closed { color: var(--muted); }
+  .bc-verdict.call { color: var(--green); } .bc-verdict.put { color: var(--red); }
+  .bc-reason { font-size: 15.5px; margin-top: 4px; max-width: 62ch; }
+  .bc-rows { display: grid; grid-template-columns: minmax(130px, max-content) 1fr; gap: 9px 18px;
+    margin-top: 18px; font-size: 14.5px; }
+  .bc-rows dt { color: var(--muted); } .bc-rows dd { margin: 0; overflow-wrap: anywhere; }
+  .bc-rows small { color: var(--muted); font-size: 12.5px; }
+  @media (min-width: 1px) { .grid.single { grid-template-columns: minmax(0, 1fr); } }
+  .adv > summary { cursor: pointer; color: var(--muted); font-size: 13px; padding: 4px 2px 10px; }
+  .all-details > summary { cursor: pointer; padding: 10px 2px; color: var(--muted); font-weight: 600; margin-bottom: 8px; }
+  .rec { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .rec th, .rec td { text-align: left; padding: 6px 12px 6px 0; vertical-align: top; }
+  .rec th { color: var(--muted); font-weight: 600; }
+  .bc-sec { margin-top: 18px; padding-top: 14px; border-top: 1px solid var(--border-soft); grid-column: 1 / -1; }
+  .bc-sec h3 { font-size: 14px; margin: 0 0 8px; font-weight: 650; }
+  .bc-sec p, .bc-sec li { font-size: 13.5px; margin: 6px 0 0; max-width: 75ch; }
+  .bc-sec ul { margin: 0; padding-left: 18px; } .bc-sec p { color: var(--muted); }
+  .bc-scroll { overflow-x: auto; }
+  .bc-tbl { border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+  .bc-tbl th, .bc-tbl td { text-align: left; padding: 6px 22px 6px 0; white-space: nowrap; }
+  .bc-tbl th { color: var(--muted); font-weight: 500; font-size: 12.5px; }
+  @media (max-width: 520px) { .bc-rows { grid-template-columns: 1fr; gap: 2px; }
+    .bc-rows dd { margin-bottom: 9px; }
+    .bc-tbl.steps td { white-space: normal; vertical-align: top; padding-right: 12px; } }
 </style>
 </head>
 <body>
@@ -486,6 +521,33 @@
 
 <div class="container">
 
+  <!-- Shown only when the server rejects a call for want of a token. Hidden
+       by default; noteUnauthorized() reveals it. -->
+  <div class="authbar" id="authbar" hidden>
+    <b>This server has an API token set and this page is not sending it.</b>
+    <span>Every panel below will stay empty until you enter it.</span>
+    <input type="password" id="auth-tok" placeholder="API token"
+           onchange="setApiToken(this.value); location.reload();"
+           style="max-width:220px">
+  </div>
+
+  <div class="status" id="status" style="margin-bottom:12px"></div>
+
+  <!-- One verdict, one timeframe. Rendered by renderCard() from /api/card. -->
+  <section class="bcard" id="bcard" aria-live="polite">
+    <div class="bc-top">
+      <div class="bc-tabs" role="group" aria-label="Timeframe">
+        <button data-v="day" class="active" aria-pressed="true">Today's close</button>
+        <button data-v="30m" aria-pressed="false">Next 30 minutes</button>
+      </div>
+      <button class="go" id="bc-run">New forecast</button>
+    </div>
+    <div id="bc-body"><div class="empty-hint">Loading…</div></div>
+  </section>
+
+  <details class="all-details" id="all-details">
+  <summary>Details</summary>
+  <details class="adv"><summary>Advanced: other symbols and timeframes</summary>
   <!-- analysis controls -->
   <div class="card" style="margin-bottom:14px">
     <div class="card-body controls">
@@ -502,28 +564,17 @@
         <button data-h="tomorrow close">tmrw close</button>
         <button data-h="1w">1 week</button>
       </div>
-      <button class="go" id="go">Analyze</button>
+      <button class="go" id="go">Run custom forecast</button>
     </div>
     <div class="card-body" style="border-top:1px solid var(--border-soft);display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:10px;padding-bottom:10px">
       <span style="font-size:10.5px;color:var(--faint);text-transform:uppercase;letter-spacing:.06em">watchlist</span>
       <span id="wl-chips" style="display:flex;gap:6px;flex-wrap:wrap"></span>
-      <input type="text" id="wl-add" placeholder="+ add symbol" style="width:110px;padding:4px 8px;font-size:12px"
+      <input type="text" id="wl-add" placeholder="+ add symbol" style="width:120px;padding:4px 8px;font-size:12px;background:var(--panel2);color:var(--text);border:1px solid var(--border);border-radius:7px"
              autocomplete="off" spellcheck="false">
     </div>
   </div>
 
-  <!-- Shown only when the server rejects a call for want of a token. Hidden
-       by default; noteUnauthorized() reveals it. -->
-  <div class="authbar" id="authbar" hidden>
-    <b>This server has an API token set and this page is not sending it.</b>
-    <span>Every panel below will stay empty until you enter it.</span>
-    <input type="password" id="auth-tok" placeholder="API token"
-           onchange="setApiToken(this.value); location.reload();"
-           style="max-width:220px">
-  </div>
-
-  <div class="status" id="status" style="margin-bottom:12px"></div>
-
+  </details>
   <!-- THE DAY TICKET — direction, the number to bid, when to sell.
        Everything below this line is context for the decision, not the
        decision. Rendered by renderTicket() from /api/ticket. -->
@@ -567,7 +618,7 @@
     <div class="ticket-block" id="tk-block" style="display:none"></div>
   </div>
 
-  <div class="grid">
+  <div class="grid single">
     <!-- left column -->
     <div class="stack">
 
@@ -619,11 +670,14 @@
         <div class="badges" id="trust"></div>
       </details>
 
+      <div class="card" id="rec-card" style="display:none"><div class="card-head"><span class="card-title">Accuracy by timeframe</span></div>
+        <div class="card-body" id="rec-body" style="overflow-x:auto"><div class="empty-hint">Nothing graded yet.</div></div></div>
+
       <div class="card" id="calib-card" style="display:none">
         <div class="calib" id="calib"></div>
       </div>
 
-      <div class="card" id="engine-card">
+      <div class="card" id="engine-card" style="display:none">
         <div class="card-head">
           <span class="card-title">Continuous calibration</span>
           <button class="score-now" onclick="showHealTab()">full log →</button>
@@ -636,7 +690,7 @@
 
     <!-- right column: prediction data -->
     <div class="stack">
-      <div class="card">
+      <div class="card" id="pdata-card" style="display:none">
         <div class="card-head"><span class="card-title">Prediction data</span>
           <span class="updated-ago" id="report-meta"></span></div>
         <div class="card-body" id="pdata">
@@ -678,6 +732,8 @@
       </div>
     </div>
   </div>
+
+  </details>
 
   <div class="disclaimer">Calibration analysis only — not financial advice. Predictions are stored locally and auto-graded every 30 minutes.</div>
 </div>
@@ -1187,7 +1243,7 @@ function renderData(j) {
   const os = j.options_signal;
   if (os && os.action) row('Options', os.action === 'SKIP'
       ? '<span style="color:var(--amber)">⏸ NO TRADE</span> — <span style="font-weight:400;color:var(--muted)">' + esc((os.reasons || []).join('; ')) + '</span>'
-        + (os.override_cost_x100 ? ' · overriding: <b>$' + os.override_cost_x100 + '/ct</b> at risk' : '')
+        + (os.max_loss_usd != null ? ' · max loss if traded: <b>$' + Math.round(os.max_loss_usd) + ' per contract</b>' : '')
       : (os.action === 'CALL' ? '📈' : '📉') + ' <b>' + os.action + '</b> @' + fmt(os.strike) +
         (os.chain ? ' · bid <b>$' + os.chain.bid_x100 + '</b>/ask $' + os.chain.ask_x100 + '/ct @' + esc(os.chain.expiry || '?') + ' exp <span class="hint">(chain — verify)</span>'
           : ' · ~$' + os.premium + '/sh' + (os.premium_x100 ? ' ($' + os.premium_x100 + ')' : '') + ' <span class="hint">(model)</span>') +
@@ -1196,6 +1252,8 @@ function renderData(j) {
   row('News flow', nv.verdict ? esc(nv.verdict.split('—')[0].trim()) : null);
   if (p.key_risk) row('Key risk', '<span style="font-weight:400;color:var(--muted)">' + esc(p.key_risk) + '</span>');
 
+  $('pdata-card').style.display = rows.length ? 'block' : 'none';
+  document.querySelector('.grid').classList.toggle('single', !rows.length);
   $('pdata').innerHTML = rows.length
     ? '<table class="pdata">' + rows.join('') + '</table>'
     : '<div class="empty-hint">No data fields.</div>';
@@ -1235,7 +1293,7 @@ function renderCards(j) {
   // line says so too; the ±0.05 fallback covers records without a verdict
   if (p.direction || p.prob_up != null) {
     const arrow = p.direction === 'up' ? '↑' : p.direction === 'down' ? '↓' : '→';
-    let d = arrow + ' <b>' + esc((p.direction || '—').toUpperCase()) + '</b>';
+    let d = arrow + ' <b>' + esc(p.direction === 'none' ? 'NO DIRECTION' : (p.direction || '—').toUpperCase()) + '</b>';
     if (p.prob_up != null) {
       d += ' · P(up) <b>' + Math.round(p.prob_up * 100) + '%</b>';
       if (p.confidence) d += ' <span class="hint">(' + esc(p.confidence.slice(0, 3)) + ')</span>';
@@ -1272,9 +1330,12 @@ function renderCards(j) {
       row('Verdict', '<span style="color:var(--amber)">⏸ NO TRADE · SKIP</span>'
         + ' — <span style="font-weight:400;color:var(--muted)">' + esc((os.reasons || []).join('; ')) + '</span>');
       // the price of overriding: per-ct outlay if the lean is taken anyway
-      if (os.override_cost_x100)
-        row('Overriding', 'taking the lean anyway: <b>$' + os.override_cost_x100
-          + '/ct</b> at risk <span class="hint">(model prem basis — graded the same way after the fact)</span>');
+      if (os.max_loss_usd != null)
+        row('If you traded anyway', 'max loss <b>$' + Math.round(os.max_loss_usd)
+          + ' per contract</b> <span class="hint">(live ask + commission, at analysis time)</span>');
+      else if (os.override_cost_x100)
+        row('If you traded anyway', 'cost unknown — no live ask <span class="hint">(model value $'
+          + os.override_cost_x100 + ', for grading only)</span>');
     } else {
       let v = (os.action === 'CALL' ? '📈' : '📉') + ' <b>' + esc(os.action) + '</b> @' + fmt(os.strike);
       if (os.chain) {
@@ -1306,8 +1367,7 @@ function renderCards(j) {
           + ' · ⏱ out at target — do not hold past');
       }
       // at-risk dollars for the account size actually traded (1–5 minis)
-      const risk = os.chain ? Math.round(os.chain.mid_x100 * (1 + (os.cost_pct || 0) / 100))
-        : (os.premium_x100 ? Math.round(os.premium_x100 * (1 + (os.cost_pct || 0) / 100)) : null);
+      const risk = os.max_loss_usd != null ? Math.round(os.max_loss_usd) : null;
       if (risk) row('At risk', '<b>$' + risk + '/ct</b> · 1 ct $' + risk + ' · 5 ct $' + (risk * 5));
       // the two numbers: buy ceiling (chain mid / model prem) and sell floor
       // (buy + ATM_DELTA 0.5 × 1σ move) — the same derivation as the 🎯 push
@@ -1369,6 +1429,119 @@ function renderCards(j) {
   $('cards').style.display = 'grid';
 }
 
+/* ================= the beginner card ================= */
+let cardView = 'day';
+function ageText(s) {
+  return s == null ? 'time unknown' : s < 60 ? 'less than a minute old'
+    : 'updated ' + Math.round(s / 60) + ' min ago';
+}
+function planHtml(p) {
+  if (!p) return '';
+  const pct = v => v == null ? '' : v <= 0.03 ? '3% or less' : v >= 0.97 ? '97% or more' : 'about ' + Math.round(v * 100) + '%';
+  const usd = v => v == null ? '?' : (v < 0 ? '−$' : '$') + Math.abs(Math.round(v));
+  const table = (head, rows, cls) => '<div class="bc-scroll"><table class="bc-tbl ' + (cls || '') + '"><tr>' + head.map(h => '<th>' + h + '</th>').join('')
+    + '</tr>' + rows.map(r => '<tr>' + r.map(x => '<td>' + x + '</td>').join('') + '</tr>').join('') + '</table></div>';
+  let h = '';
+  if (p.action === 'SKIP') {
+    if ((p.needs || []).length)
+      h += '<section class="bc-sec"><h3>Skip for now. A trade needs:</h3><ul>' + p.needs.map(n => '<li>' + esc(n) + '.</li>').join('') + '</ul></section>';
+  } else {
+    const n = p.contracts, t = p.target, s = p.stop;
+    h += '<section class="bc-sec"><h3>Trade plan (paper), one contract</h3>' + table(['Step', 'Do this', 'Chance'], [
+      ['1. Buy', esc(p.action) + ' ' + esc(p.contract.strike) + ', expiry ' + esc(p.contract.expiry) + ', limit <b>$' + fmt(p.buy_limit) + '</b>, never above $' + fmt(p.never_above), ''],
+      ['2. Take profit', 'index reaches <b>' + fmt(t.index) + '</b>: sell near $' + fmt(t.option) + ', gain about ' + usd(t.profit_usd), pct(t.chance)],
+      ['3. Cut the loss', 'index reaches <b>' + fmt(s.index) + '</b>: sell near $' + fmt(s.option) + ', lose about ' + usd(s.loss_usd), pct(s.chance)],
+      ['4. Out by', '<b>' + esc(p.exit_by) + ' ET</b>, whatever the price', ''],
+      ['Most you can lose', '<b>' + usd(p.max_loss_usd) + '</b> a contract', '']], 'steps')
+      + '<p>Option prices at steps 2 and 3 are estimates; time decay lowers them later in the day. Chance is of touching that level before the close.'
+      + (n === 0 ? ' This costs more than the account size in Settings.' : '') + '</p></section>';
+  }
+  if ((p.cost_check || []).length)
+    h += '<section class="bc-sec"><h3>Cost check</h3>' + table(['Contract', 'Cost', 'Most you can lose', 'Must finish past', 'Chance it does'],
+      p.cost_check.map(k => [esc(k.side) + ' ' + esc(k.strike), usd(k.cost_usd), usd(k.max_loss_usd),
+        fmt(k.break_even) + ' (' + (k.move_needed >= 0 ? '+' : '−') + fmt(Math.abs(k.move_needed)) + ')', pct(k.chance)])) + '</section>';
+  return h;
+}
+function ladderHtml(c) {
+  if (!(c.ladder || []).length) return '';
+  const open = c.market !== 'OPEN';
+  return '<section class="bc-sec"><h3>How far it could go, and by when</h3><div class="bc-scroll"><table class="bc-tbl"><tr><th>By (ET)</th><th>Likely low to high</th><th>Extreme low to high</th><th>Likely move</th></tr>'
+    + c.ladder.map(r => '<tr><td>' + esc(r.by) + '</td><td><b>' + fmt(r.low) + ' to ' + fmt(r.high) + '</b></td><td>' + fmt(r.extreme_low) + ' to ' + fmt(r.extreme_high) + '</td><td>±' + fmt(r.points) + '</td></tr>').join('')
+    + '</table></div><p>Likely: stays inside the whole time on about 85 days in 100. Extreme: about 97 in 100. Neither says which way.'
+    + (c.ladder_held ? ' On past days it had not seen, the likely range held ' + Math.round(c.ladder_held[0] * 100) + '% to ' + Math.round(c.ladder_held[1] * 100) + '% of the time, depending on the hours covered.' : '')
+    + (open ? ' Measured from the opening price; the last price stands in for it until the market opens.' : '') + '</p></section>';
+}
+function lateHtml(l) {
+  if (!l) return '';
+  const usd = v => (v < 0 ? '−$' : '$') + Math.abs(v).toFixed(2), t = l.today;
+  let now = 'Records one call at 3:31 PM ET on full trading days.';
+  if (t && t.call === 'none') now = 'Today: no call, the blend was too close to 50/50.';
+  else if (t && t.call === 'missed') now = 'Today was missed: the app was not running at 3:31 PM ET.';
+  else if (t && t.call === 'error') now = 'Today failed: ' + esc(t.error) + '.';
+  else if (t) now = 'Today: ' + esc(t.call) + ' into the close (' + Math.round(t.prob_up * 100) + '% chance of rising).';
+  const words = { 'no quote': 'no usable quote', 'no credit': 'nothing left after the bid-ask gap', open: 'open' };
+  const cell = m => {
+    const x = t && (t.trades || []).find(q => q.symbol === m.symbol);
+    if (!x) return '–';
+    const legs = 'sell ' + esc(x.short) + ' / buy ' + esc(x.long) + ' ' + esc(x.side);
+    return legs + (x.status === 'closed' ? ', <b>' + usd(x.pnl_usd) + '</b>' : x.status === 'open' ? ', credit $' + fmt(x.credit) : ', ' + words[x.status]);
+  };
+  return '<section class="bc-sec"><h3>3:30 PM test signal: paper only, do not trade</h3><p style="color:var(--text)">' + now + '</p>'
+    + '<div class="bc-scroll"><table class="bc-tbl steps"><tr><th>Market</th><th>Today</th><th>Graded</th><th>Average</th><th>Worst</th><th>Verdict</th></tr>'
+    + l.markets.map(m => '<tr><td>' + esc(m.symbol.replace('^', '')) + '</td><td>' + cell(m) + '</td><td>' + m.n + ' of ' + l.need + '</td><td>'
+      + (m.n ? usd(m.avg_usd) : '–') + '</td><td>' + (m.n ? usd(m.worst_usd) : '–') + '</td><td>' + esc(m.label) + '</td></tr>').join('')
+    + '</table></div><p>Profit is per spread, sold at the bid and bought at the ask, after $1.30 in fees.'
+    + (l.missed ? ' ' + l.missed + ' day' + (l.missed === 1 ? '' : 's') + ' missed.' : '') + '</p></section>';
+}
+function renderCard(c) {
+  const pct = v => Math.round(v * 100) + '%';
+  const cls = { WAIT: 'wait', CLOSED: 'closed', 'PAPER CALL': 'call', 'PAPER PUT': 'put' }[c.verdict] || 'wait';
+  const row = (k, v) => v ? '<dt>' + k + '</dt><dd>' + v + '</dd>' : '';
+  const k = c.cost;
+  document.querySelector('.bc-tabs [data-v="day"]').textContent = c.day_label || "Today's close";
+  $('bc-body').className = 'ready';
+  $('bc-body').innerHTML =
+    '<div><div class="bc-verdict ' + cls + '">' + esc(c.verdict) + (c.verdict === 'WAIT' ? ' <span style="font-size:18px">no trade now</span>' : '') + '</div>'
+    + '<div class="bc-reason">' + esc(c.reason || '') + '.</div></div><dl class="bc-rows">'
+    + row('Price', c.price == null ? 'unavailable' : esc(c.symbol.replace('^', '')) + ' <b>' + fmt(c.price) + '</b> <small>'
+        + (c.price_delayed ? 'delayed, ' : '') + (c.market === 'OPEN' ? ageText(c.price_age_sec) : 'last price') + '</small>')
+    + row('Chance of rising', c.chance_up == null ? '' : pct(c.chance_up) + (c.made_at ? ' <small>forecast at ' + esc(c.made_at) + ' ET</small>' : ''))
+    + row('Likely range', c.range && !(c.ladder || []).length ? '<b>' + fmt(c.range[0]) + ' to ' + fmt(c.range[1]) + '</b> <small>' + esc(c.range_note || '') + '</small>' : '')
+    + row('What would change this', c.trigger && !(c.plan && (c.plan.needs || []).length) ? esc(c.trigger) : '')
+    + row('What a trade costs', k && !(c.plan && (c.plan.cost_check || []).length) ? esc(k.side) + ' ' + esc(k.strike) + ': cost $' + Math.round(k.cost_usd) + ', max loss $' + Math.round(k.max_loss_usd)
+        + ', break-even ' + fmt(k.break_even) + ' <small>one contract at the ask, expiry ' + esc(k.expiry) + '; check your broker</small>' : '')
+    + row('Next forecast', c.next_forecast ? esc(c.next_forecast) : '')
+    + row('Track record', esc((c.track || {}).text || 'Not proven'))
+    + row('Paper results', c.paper && c.paper.closed ? c.paper.closed + ' trades, ' + c.paper.wins + ' wins, total '
+        + (c.paper.total_pnl_usd < 0 ? '−$' : '$') + Math.abs(Math.round(c.paper.total_pnl_usd)) : '')
+    + '</dl>' + planHtml(c.plan) + ladderHtml(c) + lateHtml(c.late);
+}
+async function loadCard() {
+  const view = cardView;
+  try {
+    const res = await fetch('/api/card?symbol=' + encodeURIComponent(state.symbol) + '&view=' + view);
+    if (!res.ok) throw new Error(res.status);
+    const c = await res.json();
+    if (view === cardView) renderCard(c);
+  } catch (e) {
+    $('bc-body').className = '';
+    $('bc-body').innerHTML = '<div class="bc-verdict wait">WAIT</div><div class="bc-reason">The app could not load current data. Do not act on an old screen.</div>';
+  }
+}
+document.querySelectorAll('.bc-tabs button').forEach(b => b.addEventListener('click', () => {
+  cardView = b.dataset.v;
+  document.querySelectorAll('.bc-tabs button').forEach(x => {
+    x.classList.toggle('active', x === b); x.setAttribute('aria-pressed', x === b);
+  });
+  loadCard();
+}));
+$('bc-run').addEventListener('click', () => {
+  const h = cardView === 'day' ? 'close' : '30m';
+  $('horizon').value = h;
+  document.querySelectorAll('#presets button').forEach(x => x.classList.toggle('active', x.dataset.h === h));
+  $('go').click();
+});
+
 /* ================= session board =================
    The trading day as a slot map: per-slot priced corridors (U-shaped sigma
    ladder), session levels, the 30-min verdicts dropped into their slot, and
@@ -1381,6 +1554,10 @@ function renderCards(j) {
 function usd(x100) {
   return x100 == null ? null : '$' + (x100 / 100).toFixed(2);
 }
+/* x100 is cents per SHARE. A contract is 100 shares, so the same number read
+   as dollars IS the per-contract amount. Printing usd() beside the words "per
+   contract" showed an $87 worst case as $0.87. */
+function usdCt(x100) { return x100 == null ? null : '$' + Math.round(x100); }
 
 async function loadTicket() {
   try {
@@ -1389,6 +1566,7 @@ async function loadTicket() {
     renderTicket(await res.json());
   } catch (e) { /* the ticket is an addition; the page still works without it */ }
   loadAnalysis();
+  loadCard();
 }
 
 /* What the market is charging, and whether this app can claim an edge on it.
@@ -1507,7 +1685,11 @@ function renderOpenPosition(t, side) {
 
 function renderTicket(t) {
   const box = $('ticket');
-  if (!t || !t.direction) { box.style.display = 'none'; return; }
+  // With no forecast, or a closed market, the card already says so; this block only repeated it.
+  if (!t || !t.direction || t.direction.prob_up == null || t.market) { box.style.display = 'none'; return; }
+  document.querySelectorAll('#ticket .tstep').forEach((el, i) => {
+    el.style.display = i && !t.direction.side ? 'none' : '';
+  });
   box.style.display = 'block';
 
   const d = t.direction || {}, b = t.bid || {}, x = t.exit || {};
@@ -1562,7 +1744,7 @@ function renderTicket(t) {
 
   // --- step 2: the number to bid
   if (b.action === 'quote') {
-    $('tk-2v').innerHTML = usd(b.limit_x100) + ' <small>/ contract</small>';
+    $('tk-2v').innerHTML = usd(b.limit_x100) + ' <small>= ' + usdCt(b.limit_x100) + ' per contract</small>';
     // The spread is the cost of crossing. It is not the risk: the same contract
     // ranged 76-115% of its close across five real sessions while quoting a 5%
     // spread, so the number that decides whether the step-3 levels mean anything
@@ -1605,12 +1787,12 @@ function renderTicket(t) {
   if (x.limit_x100 != null) {
     risk.style.display = 'flex';
     risk.innerHTML =
-      '<span>win <b>' + usd(x.profit_x100) + '</b></span>' +
-      '<span>lose <b>' + usd(x.loss_x100) + '</b></span>' +
+      '<span>win <b>' + usdCt(x.profit_x100) + '</b></span>' +
+      '<span>lose <b>' + usdCt(x.loss_x100) + '</b></span>' +
       '<span>reward:risk <b>' + (x.reward_risk == null ? '—' : x.reward_risk + ':1') + '</b></span>' +
-      '<span class="worst">worst case <b>−' + usd(x.max_loss_x100) + '</b> per contract</span>' +
+      '<span class="worst">worst case <b>−' + usdCt(x.max_loss_x100) + '</b> per contract</span>' +
       '<span>breakeven <b>' + (x.breakeven_move == null ? '—' : x.breakeven_move + ' pts') + '</b></span>' +
-      '<span style="margin-left:auto">friction ' + usd(x.friction_x100) +
+      '<span style="margin-left:auto">friction ' + usdCt(x.friction_x100) +
       ' (spread + commission) · <b>not risk free</b></span>';
   } else {
     risk.style.display = 'none';
@@ -1618,7 +1800,7 @@ function renderTicket(t) {
 
   // --- why it is not tradeable, in the trader's own terms
   const blk = $('tk-block');
-  const reasons = (t.reasons || []).filter(r => r && !(d.reasons || []).includes(r));
+  const reasons = (t.reasons || []).filter(r => r && !/nothing to (bid|plan)/.test(r) && !(d.reasons || []).includes(r));
   if (!t.tradable && reasons.length) {
     blk.style.display = 'block';
     blk.innerHTML = '<b>Not tradeable</b><ul>' +
@@ -1649,7 +1831,7 @@ function renderSession(j) {
     + ' · ' + esc(sess.open) + '–' + esc(sess.close) + ' ET'
     + ' <span class="score">'
     + (sc.calls ? '✓' + (sc.hits || 0) + ' ✗' + ((sc.calls || 0) - (sc.hits || 0)) + ' of ' + sc.calls + ' · ' : '')
-    + 'slots ' + (sc.slots_done || 0) + '/' + (sc.of || 0) + '</span>';
+    + 'slots ' + (sc.slots_done || 0) + '/' + (sc.of || 0) + (sc.missed ? ' · ' + sc.missed + ' missed' : '') + '</span>';
   const statusHtml = j.status
     ? '<div class="lv" style="border-bottom:none;padding:2px 0 6px"><span class="hint">' + esc(j.status) + '</span></div>'
     : '';
@@ -1679,7 +1861,7 @@ function renderSession(j) {
 
   // slot rows
   const rows = (j.slots || []).map(s => {
-    const stIcon = s.status === 'done' ? '✓' : s.status === 'live' ? '●' : '○';
+    const stIcon = s.status === 'live' ? '<span style="color:var(--green)">●</span>' : s.status === 'done' ? '<span style="color:var(--faint)">•</span>' : '○';
     let move = '<span class="hint">—</span>';
     if (s.actual_pts != null) {
       const cls = s.actual_dir || 'flat';
@@ -1697,11 +1879,11 @@ function renderSession(j) {
       const tgt = pr.point != null
         ? ' <span class="hint" title="point prediction (price target)">→ ' + fmt(pr.point) + '</span>' : '';
       const mu = pr.move_usd != null
-        ? ' <span class="hint" title="gross expected move, $ per contract (100× pts), before premium &amp; costs">'
+        ? ' <span class="hint" title="an ESTIMATE of the move in index dollars, not a trade result">est. move '
           + (pr.move_usd >= 0 ? '+' : '−') + '$' + Math.abs(pr.move_usd) + '/ct</span>' : '';
       const prem = pr.premium_x100 != null
-        ? ' <span class="hint" title="ATM premium estimate, $ per contract">~$' + Math.round(pr.premium_x100) + '/ct</span>' : '';
-      sig = '<span class="sig">' + chip + esc((pr.direction || '').toUpperCase()) + pu + hit + tgt + mu + prem + '</span>';
+        ? ' <span class="hint" title="model value of the option, not a market price">model price ~$' + Math.round(pr.premium_x100) + '/ct</span>' : '';
+      sig = '<span class="sig">' + chip + esc(pr.direction === 'none' ? 'NO DIRECTION' : (pr.direction || '').toUpperCase()) + pu + hit + tgt + mu + prem + '</span>';
     }
     if (!pr && s.plan) {
       // conditional plan row: structural lean + the slot's own numbers
@@ -1728,7 +1910,7 @@ function renderSession(j) {
       const tgt = pl.target != null
         ? ' <span class="hint" title="scenario price at slot end if the drift persists">→ ' + fmt(pl.target) + '</span>' : '';
       const du = pl.usd_drift != null
-        ? ' <span class="hint" title="gross $ per contract of one slot\u0027s drift (100× pts), before costs">'
+        ? ' <span class="hint" title="gross $ per contract of one slot\u0027s drift (100× pts), before costs">est. move '
           + (pl.usd_drift >= 0 ? '+' : '−') + '$' + Math.abs(pl.usd_drift) + '/ct</span>' : '';
       const cond = llm.condition
         ? '<span class="hint" style="display:block">' + esc(llm.condition) + '</span>' : '';
@@ -1737,8 +1919,9 @@ function renderSession(j) {
         + (pl.as_of ? ' <span class="hint">as of ' + esc(pl.as_of) + '</span>' : '')
         + '</span>' + cond;
     }
-    const corridor = s.band
-      ? '<span class="hint" title="' + s.sigma_pct + '% priced 1σ per slot">[' + fmt(s.band[0]) + '–' + fmt(s.band[1]) + ']</span>'
+    if (s.missed) sig = '<span class="badge warn">MISSED</span> <span class="hint">' + esc(s.missed) + '</span>';
+    const corridor = s.band_source === 'not recorded' ? '<span class="hint">not recorded</span>' : s.band
+      ? '<span class="hint" title="' + s.sigma_pct + '% typical move · ' + esc(s.band_source || '') + '">[' + fmt(s.band[0]) + '–' + fmt(s.band[1]) + ']</span>'
         + (s.usd_band != null ? ' <span class="hint" title="priced 1σ move in $ per contract (100× pts)">±$' + s.usd_band + '</span>' : '')
       : (s.sigma_pts != null ? '<span class="hint">±' + fmt(s.sigma_pts) + ' pts (' + s.sigma_pct + '%)</span>' : '');
     return '<tr class="' + esc(s.status) + (s.plan && !pr ? ' planned' : '') + '"><td class="slot"><span class="st">' + stIcon + '</span> '
@@ -1770,7 +1953,22 @@ document.querySelectorAll('.tab-bar button').forEach(b =>
   }));
 
 /* ================= accuracy strip ================= */
+async function loadRecord() {
+  try {
+    const j = await (await fetch('/api/record?symbol=' + encodeURIComponent(state.symbol))).json();
+    $('rec-card').style.display = j.rows && j.rows.length ? 'block' : 'none';
+    if (!j.rows || !j.rows.length) return;
+    const p = v => v == null ? '—' : Math.round(v * 100) + '%';
+    $('rec-body').innerHTML = '<table class="rec"><tr><th>Timeframe</th><th>Forecasts</th><th>Direction right</th><th>Range held</th><th>Against “no change”</th><th>Verdict</th></tr>'
+      + j.rows.map(r => '<tr><td>' + esc(r.name) + '</td><td>' + r.n + ' over ' + r.days + ' days</td><td>' + p(r.hit_rate)
+        + (r.hit_ci ? ' <span class="hint">(' + p(r.hit_ci[0]) + ' to ' + p(r.hit_ci[1]) + ', ' + r.n_calls + ' calls)</span>' : '')
+        + '</td><td>' + p(r.band85) + ' <span class="hint">goal 85%</span></td><td>'
+        + (r.skill_vs_no_change == null ? '—' : (r.skill_vs_no_change >= 0 ? 'better by ' : 'worse by ') + Math.abs(Math.round(r.skill_vs_no_change * 100)) + '%')
+        + '</td><td><b>' + esc(r.label) + '</b></td></tr>').join('') + '</table>';
+  } catch (e) { /* keep the last table */ }
+}
 async function loadCalib() {
+  loadRecord();
   try {
     const res = await fetch('/api/calibration');
     const c = await res.json();
@@ -1790,7 +1988,7 @@ async function loadCalib() {
       return;
     }
     $('calib').innerHTML =
-      '<span class="title">Tool accuracy record</span>' +
+      '<span class="title">All horizons mixed (technical)</span>' +
       '<span>scored <b>' + c.n + '</b></span>' +
       '<span>MAE <b>' + (c.mae_pct != null ? c.mae_pct + '%' : '—') + '</b></span>' +
       '<span>skill vs naive <b>' + (c.skill_vs_naive != null ? fmtSigned(c.skill_vs_naive*100, 0) + '%' : '—') + '</b></span>' +
@@ -1855,6 +2053,7 @@ async function loadHeal() {
       '</div>';
 
     // --- main card: gauges + latest corrections ---
+    $('engine-card').style.display = h && h.n_updates ? 'block' : 'none';
     if (!h || !h.n_updates) {
       $('engine-body').innerHTML =
         '<div style="font-size:11px;color:var(--faint);margin-bottom:2px">neutral priors · bounded · updated per grading pass</div>' +
@@ -1995,7 +2194,7 @@ function pollHealth() {
       if (w) w.hidden = true;          // recovered — clear the banner
     } else {
       el.className = 'health bad';
-      const bits = [j.error || 'oMLX unreachable'];
+      const bits = [(j.error || 'The model server cannot be reached').replace(/^\w*Error: /, '')];
       if (j.corrupted_files && j.corrupted_files.length)
         bits.push(j.corrupted_files.length + ' quarantined file(s)');
       el.title = bits.join(' · ');
@@ -2003,7 +2202,7 @@ function pollHealth() {
       if (w) {
         w.hidden = false;
         w.textContent = '⚠ ' + bits.join(' · ') +
-          ' — analyses will fail until this clears';
+          '. Press New forecast to try again once it is fixed.';
       }
     }
   }).catch(() => {
@@ -2138,7 +2337,8 @@ async function loadSettings() {
   $('set-body').innerHTML =
   '<div class="set-sec"><h3>Telegram push</h3>' +
     '<div class="set-row"><label>Notifications</label>' +
-      '<input type="checkbox" ' + (tg.enabled ? 'checked' : '') + ' onchange="patchSettings({telegram:{enabled:this.checked}})">' +
+      '<input type="checkbox" ' + (tg.active ? 'checked ' : '') + (tg.locked_off ? 'disabled ' : '') + 'onchange="patchSettings({telegram:{enabled:this.checked}})">' +
+      (tg.locked_off ? '<span class="hint">off on this machine (TELEGRAM_ENABLED=false)</span>' : '') +
       '<span class="hint">' + (tgs.token_set ? 'token set' : '⚠ no bot token — pushes will not send') +
       (tg.token_mask ? ' · ' + sEsc(tg.token_mask) : '') + '</span></div>' +
     '<div class="set-row"><label>Default group chat</label>' +
@@ -2435,6 +2635,7 @@ fetch('/api/settings').then(r => r.json())
   .then(s => applyDefaultHorizon((s.predict || {}).default_horizon)).catch(() => {});
 // keep tracking fresh so a grading pass updates the verdict without a reload
 setInterval(pollTracking, 30000);
+setInterval(loadCard, 30000);
 loadCalib();
 loadHeal();
 loadAccLog();

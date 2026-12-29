@@ -171,12 +171,13 @@ def levels(symbol: str, today=None) -> dict:
     '1d' feed would silently show YESTERDAY's session)."""
     today = today or datetime.now(ET).date()
     out: dict = {}
+    q_last = None
     try:
         q = data.fetch_quote(symbol) or {}
         if q.get("previous_close") is not None:
             out["prev_close"] = q["previous_close"]
         if q.get("last_price") is not None:
-            out["last"] = q["last_price"]
+            out["last"] = q_last = q["last_price"]
     except Exception:
         pass
     try:
@@ -191,6 +192,13 @@ def levels(symbol: str, today=None) -> dict:
         out["day_high"] = round(float(h["High"].max()), 2)
         out["day_low"] = round(float(h["Low"].min()), 2)
         out["last"] = round(float(h["Close"].iloc[-1]), 2)
+        # After the bell the exchange's own closing print is the price. The
+        # last bar of a bridged tape is an estimate from SPY, and the page
+        # showed both: 741.40 in the header, "last 741.87" on the board.
+        now = datetime.now(ET)
+        if (q_last is not None and today == now.date()
+                and now.hour * 60 + now.minute >= config.session_close_min(today)):
+            out["last"] = q_last
         # VWAP: volume-weighted typical price; close-based if no volume
         try:
             vol = h["Volume"]
@@ -233,6 +241,7 @@ def _slot_predictions(symbol: str, slots: list[dict]) -> dict[str, dict]:
     is within ~35 min (the intraday cron's shape). Close-target records
     are NOT slot opinions — they're skipped."""
     by_slot: dict[str, dict] = {}
+    sched: set = set()
     for rec in _today_records(symbol):
         try:
             created = datetime.fromisoformat(rec.get("created_at") or "")
@@ -251,7 +260,22 @@ def _slot_predictions(symbol: str, slots: list[dict]) -> dict[str, dict]:
                     os_ = rec.get("options_signal") or {}
                     snap = rec.get("snapshot_at_analysis") or {}
                     pt, spot = p.get("point_prediction"), snap.get("spot")
+                    # The slot keeps the forecast it was issued: the scheduled
+                    # one, else the first. A later re-run used to replace it.
+                    is_sched = rec.get("trigger") == "scheduled"
+                    if p.get("prob_up") is None:
+                        by_slot.setdefault(s["start"], {"failed": True})
+                        break
+                    have = by_slot.get(s["start"])
+                    if have and not have.get("failed") and (
+                            s["start"] in sched or not is_sched):
+                        break
+                    if is_sched:
+                        sched.add(s["start"])
                     by_slot[s["start"]] = {
+                        "spot": spot,
+                        "sigma_pct": snap.get("sigma_pct"),
+                        "range_85": p.get("range_85"),
                         "created_at": ct,
                         "target": target.strftime("%H:%M"),
                         "direction": p.get("direction"),
@@ -314,6 +338,11 @@ def _plan_inputs(symbol: str) -> dict:
     return pi
 
 
+def _direction_cfg() -> tuple[float, float]:
+    from . import scoring
+    return scoring._dir_cfg()
+
+
 def plan_row(slot: dict, lv: dict, pi: dict, now_et: datetime,
              annual: float | None) -> dict:
     """A CONDITIONAL plan for a slot that hasn't opened yet.
@@ -374,6 +403,14 @@ def plan_row(slot: dict, lv: dict, pi: dict, now_et: datetime,
                 row["usd_drift"] = round(drift * CONTRACT_MULT)
                 z = drift_to_end / (anchor * sig / 100.0)
                 row["p_up_if_persists"] = round(_norm_cdf(z), 3)
+                # An up arrow beside "P(up) 47%" and a target below spot is
+                # two answers. The arrow stays only when both agree.
+                up_min, down_max = _direction_cfg()
+                pu = row["p_up_if_persists"]
+                drift_dir = ("up" if pu >= up_min else
+                             "down" if pu <= down_max else None)
+                if row["lean"] != drift_dir:
+                    row["structure"], row["lean"] = row["lean"], None
         except Exception:
             pass
     return row
@@ -461,7 +498,7 @@ def grade_slot(pred: dict | None, status: str, actual_dir: str | None) -> None:
     if not pred or status != "done" or not actual_dir:
         return
     pred["hit"] = (pred["direction"] == actual_dir
-                   if pred.get("direction") else None)
+                   if pred.get("direction") in ("up", "down") else None)
 
 
 def board(symbol: str, now_et: datetime | None = None) -> dict:
@@ -481,7 +518,7 @@ def board(symbol: str, now_et: datetime | None = None) -> dict:
     # corrected number (otherwise the board and the verdicts disagree)
     try:
         from . import adaptive
-        _ad = adaptive.summary(symbol)
+        _ad = adaptive.summary(symbol, SLOT_MINUTES)
         _ss = _ad.get("sigma_scale_applied") or 1.0
         if annual is not None and abs(_ss - 1.0) > 1e-6:
             annual = round(annual * _ss, 2)
@@ -515,17 +552,43 @@ def board(symbol: str, now_et: datetime | None = None) -> dict:
             s["sigma_pct"] = round(sp, 3)
             if anchor:
                 s["sigma_pts"] = round(anchor * sp / 100, 2)
-        if anchor and s.get("sigma_pts"):
+        pred = pred_by_slot.get(s["start"])
+        failed = bool(pred and pred.get("failed"))
+        if failed:
+            pred = None
+        st = moves.get(s["start"]) or {}
+        s["status"] = st.get("status", "upcoming")
+        if s["status"] == "upcoming" and s["end_et"] <= now_et.isoformat():
+            s["status"] = "done"          # no bars, but the slot is over
+        frozen = pred and pred.get("spot") and pred.get("sigma_pct")
+        if frozen:
+            # What was forecast, as it was forecast. Every row used to be
+            # rebuilt around the live price, so 09:30's range moved all day.
+            pts = pred["spot"] * pred["sigma_pct"] / 100.0
+            s["sigma_pct"], s["sigma_pts"] = pred["sigma_pct"], round(pts, 2)
+            s["band"] = [round(pred["spot"] - pts, 2), round(pred["spot"] + pts, 2)]
+            s["usd_band"] = round(pts * CONTRACT_MULT)
+            s["band_source"] = "issued"
+        elif s["status"] == "done":
+            for k in ("sigma_pct", "sigma_pts"):
+                s.pop(k, None)
+            s["band"], s["band_source"] = None, "not recorded"
+        elif anchor and s.get("sigma_pts"):
+            s["band_source"] = "live estimate"
             # concrete 1σ band + gross $/contract (100× pts) — the numbers a
             # small account sizes by, unique per slot via the U-weighted ladder
             s["band"] = [round(anchor - s["sigma_pts"], 2),
                          round(anchor + s["sigma_pts"], 2)]
             s["usd_band"] = round(s["sigma_pts"] * CONTRACT_MULT)
-        st = moves.get(s["start"]) or {}
-        s["status"] = st.get("status", "upcoming")
+        if s["status"] == "done" and not pred:
+            from . import autorefresh
+            why = autorefresh.slot_note(
+                symbol, datetime.fromisoformat(s["start_et"]).strftime("%Y%m%dT%H%M"))
+            s["missed"] = ("the model's answer could not be read" if failed
+                           else "the app was not running" if why is None
+                           else why or "no forecast was made")
         s["actual_pts"] = st.get("actual_pts")
         s["actual_dir"] = st.get("actual_dir")
-        pred = pred_by_slot.get(s["start"])
         grade_slot(pred, s["status"], s["actual_dir"])
         s["prediction"] = pred
 
@@ -561,6 +624,7 @@ def board(symbol: str, now_et: datetime | None = None) -> dict:
         "slots": slots,
         "score": {"slots_done": n_done, "of": len(slots),
                   "calls": len(hits),
+                  "missed": sum(1 for s in slots if s.get("missed")),
                   "hits": sum(1 for s in hits if s["prediction"]["hit"])},
     }
 

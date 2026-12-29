@@ -168,7 +168,7 @@ def test_board_applies_adaptive_sigma(monkeypatch):
     monkeypatch.setattr(session, "levels", lambda sym, today=None: {"prev_close": 731.0})
     monkeypatch.setattr(quality, "minute_bars", lambda sym, period="1d": None)
     monkeypatch.setattr(adaptive, "summary",
-                        lambda sym=None: {"sigma_scale_applied": 0.8, "n_sigma": 5})
+                        lambda sym=None, tmin=None: {"sigma_scale_applied": 0.8, "n_sigma": 5})
     b = session.board("^XSP", datetime(2026, 12, 24, 10, 0, tzinfo=ET))
     assert b["day_sigma_pct"] == pytest.approx(10.08, abs=0.01)
     assert "adaptive" in b["sigma_source"]

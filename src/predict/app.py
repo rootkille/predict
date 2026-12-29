@@ -51,6 +51,8 @@ _BATCH_JOBS = {
     "day":    "scripts/day_call.py",       # the session's daily direction call
     "digest": "scripts/daily_digest.py",   # close summary, 16:15 ET Mon-Fri
     "brief":  "scripts/morning_brief.py",  # pre-market brief, 09:00 ET Mon-Fri
+    "late":   "scripts/late_day.py",       # paper-only 15:30 signal, 15:31 ET
+    "lategrade": "scripts/late_day.py",    # settle it, 16:20 ET
 }
 
 
@@ -104,6 +106,8 @@ def scheduler_due(now_et, last: dict, running: dict | None = None,
                09:45 still fires later the same session.
       digest — 16:15 ET Mon-Fri, at most once per calendar day
       brief  — 09:00 ET Mon-Fri, at most once per calendar day
+      late   — 15:31 to 15:40 ET Mon-Fri: the paper-only 15:30 signal
+      lategrade — 16:20 ET Mon-Fri: settle it at the official close
     """
     due: list[tuple[str, object]] = []
     slot = now_et.replace(minute=0 if now_et.minute < 30 else 30,
@@ -126,6 +130,14 @@ def scheduler_due(now_et, last: dict, running: dict | None = None,
         if (now_et >= now_et.replace(hour=9, minute=0, second=0, microsecond=0)
                 and _fired_key(last.get("brief")) != _fired_key(now_et.date())):
             due.append(("brief", now_et.date()))
+        # the 15:30 paper signal: a late start is a missed day, not a late call
+        from . import lateday as _ld
+        minute = now_et.hour * 60 + now_et.minute
+        today = _fired_key(now_et.date())
+        if _ld.WINDOW[0] <= minute < _ld.WINDOW[1] and _fired_key(last.get("late")) != today:
+            due.append(("late", now_et.date()))
+        if minute >= _ld.GRADE_FROM and _fired_key(last.get("lategrade")) != today:
+            due.append(("lategrade", now_et.date()))
     return due
 
 
@@ -450,6 +462,9 @@ def api_analyze(req: AnalyzeRequest):
                                      mode=(req.mode or "live").strip().lower())
         return record
     except Exception as e:
+        from . import llm
+        if isinstance(e, llm.ModelError):
+            return JSONResponse({"error": str(e)}, status_code=503)
         return _fail("/api/analyze", e)
 
 
@@ -500,6 +515,13 @@ def health(probe: bool = True):
         # model is down" and "the model name is wrong" need different fixes.
         out.update(status="degraded", probe="unreachable",
                    error=f"{type(e).__name__}: {e}"[:300])
+        return JSONResponse(out, status_code=503)
+
+    # Listed is not the same as able to answer
+    last = llm.LAST_CHAT
+    if last["ok"] is False:
+        out.update(status="degraded", probe="chat failed",
+                   error=f"The last forecast failed at {last['at']}: {last['error']}")
         return JSONResponse(out, status_code=503)
 
     # Quarantined files are data the app threw away because it could not read
@@ -618,6 +640,11 @@ def api_settings_patch(req: SettingsPatch):
 def api_telegram_test(req: TelegramTestRequest):
     """Send a probe message (default chat unless chat_id given)."""
     from . import settings as settings_mod, telegram
+    if not settings_mod.tg_enabled():
+        return JSONResponse({"error": "Telegram is turned off"
+                             + (" on this machine (TELEGRAM_ENABLED=false)"
+                                if settings_mod.tg_locked_off() else "")},
+                            status_code=409)
     chat = (req.chat_id or "").strip() or settings_mod.tg_default_chat()
     if not chat:
         return JSONResponse({"error": "no default chat configured — set one first"},
@@ -708,6 +735,23 @@ def api_ticket(symbol: str):
         return ticket_mod.build(symbol)
     except Exception as e:
         return _fail("GET /api/ticket", e)
+
+
+@app.get("/api/card")
+def api_card(symbol: str = "^XSP", view: str = "day"):
+    """The beginner card: one verdict for one timeframe."""
+    try:
+        from . import card
+        return card.build(symbol.strip().upper(), view)
+    except Exception as e:
+        return _fail("GET /api/card", e)
+
+
+@app.get("/api/record")
+def api_record(symbol: str | None = None):
+    """Accuracy per horizon, never pooled."""
+    from . import scoring
+    return {"rows": scoring.horizon_record(symbol.strip().upper() if symbol else None)}
 
 
 @app.get("/api/analysis")
@@ -827,6 +871,7 @@ def api_system():
         "watchlist_count": len(watchlist_mod.load()),
         "telegram": {
             "enabled": settings_mod.tg_enabled(),
+            "locked_off": settings_mod.tg_locked_off(),
             "token_set": bool(settings_mod.tg_token()),
             "default_chat": settings_mod.tg_default_chat(),
             "dm_chat": settings_mod.tg_dm_chat(),
@@ -1061,7 +1106,10 @@ def main():
     # 0.0.0.0 so other machines on the LAN can reach the UI (was 127.0.0.1)
     import os
     host = os.environ.get("PREDICT_HOST", "0.0.0.0")
-    uvicorn.run(app, host=host, port=8777)
+    # PREDICT_LISTEN_PORT is for running without Docker (run.sh sets it). In the
+    # container the app stays on 8777 and compose maps PREDICT_PORT to it.
+    uvicorn.run(app, host=host,
+                port=int(os.environ.get("PREDICT_LISTEN_PORT", "8777")))
 
 
 if __name__ == "__main__":

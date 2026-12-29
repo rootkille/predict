@@ -45,6 +45,7 @@ def validate(prediction: dict | None, feats: dict) -> tuple[dict | None, list[st
     spot = feats.get("spot")
     sigma = feats.get("horizon_sigma_pct")
     tmin = (feats.get("horizon") or {}).get("trading_minutes_ahead")
+    floor = round(MIN_BAND_SIGMA * float(feats.get("band_scale") or 1.0), 4)
 
     # --- 1. probability caps ---
     p = prediction.get("prob_up")
@@ -83,14 +84,14 @@ def validate(prediction: dict | None, feats: dict) -> tuple[dict | None, list[st
                 lo, hi = prediction[key]
             width_sigma = ((hi - lo) / 2) / spot * 100 / sigma if sigma else None
             if width_sigma is not None:
-                if key == "range_85" and width_sigma < MIN_BAND_SIGMA:
-                    # widen to MIN_BAND_SIGMA around midpoint
+                if key == "range_85" and width_sigma < floor:
+                    # widen to floor around midpoint
                     mid = (hi + lo) / 2
-                    half = sigma * MIN_BAND_SIGMA / 100 * spot
+                    half = sigma * floor / 100 * spot
                     prediction[key] = [round(mid - half, 2), round(mid + half, 2)]
                     flags.append(
-                        f"range_85 width was only {width_sigma:.1f}σ (<{MIN_BAND_SIGMA}σ) "
-                        f"— widened to {MIN_BAND_SIGMA}σ band"
+                        f"range_85 width was only {width_sigma:.1f}σ (<{floor}σ) "
+                        f"— widened to {floor}σ band"
                     )
                 elif width_sigma > MAX_BAND_SIGMA:
                     flags.append(f"{key} spans {width_sigma:.1f}σ — suspiciously wide, verify thesis")
@@ -128,3 +129,40 @@ def validate(prediction: dict | None, feats: dict) -> tuple[dict | None, list[st
             flags.append(f"{k} was NaN/inf — removed")
 
     return prediction, flags
+
+
+def resolve_direction(prediction: dict | None, spot, up_min: float = 0.55,
+                      down_max: float = 0.45) -> list[str]:
+    """The ONE direction, derived from the final P(up). Edits in place.
+
+    Runs last, after every adjustment to the probability and to the point. The
+    model's own word used to survive next to a probability that later steps had
+    moved, so the page printed "UP 60%" over a target below spot and "DOWN"
+    over P(up) 54%.
+
+    When the point sits on the other side of spot, the read contradicts itself
+    and there is no direction. The point is NOT moved to force agreement."""
+    if not prediction:
+        return []
+    said = prediction.get("direction")
+    prediction.setdefault("direction_model", said)
+    prediction["direction_conflict"] = False
+    p = prediction.get("prob_up")
+    if p is None:
+        prediction["direction"] = "none"
+        return ["no probability — direction set to none"]
+    p = float(p)
+    d = "up" if p >= up_min else "down" if p <= down_max else "none"
+    flags = []
+    pt = prediction.get("point_prediction")
+    if d != "none" and pt is not None and spot:
+        gap = float(pt) - float(spot)
+        if (d == "up" and gap < 0) or (d == "down" and gap > 0):
+            prediction["direction_conflict"] = True
+            flags.append(f"P(up) {p:.2f} says {d} but the point {pt} is on the "
+                         f"other side of spot {spot} — no direction")
+            d = "none"
+    if said != d and not flags:
+        flags.append(f"direction '{said}' replaced by '{d}' (P(up) {p:.2f})")
+    prediction["direction"] = d
+    return flags

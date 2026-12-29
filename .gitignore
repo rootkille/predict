@@ -30,3 +30,6 @@ venv/
 .idea/
 .vscode/
 .env.*
+
+# downloaded history for the backtests; scripts/fetch_research_data.py rebuilds it
+research_data/

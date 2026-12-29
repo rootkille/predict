@@ -191,20 +191,20 @@ def test_bias_correction_needs_samples(fake_scorecard):
 
 def test_bias_correction_computes_mean(fake_scorecard):
     fake_scorecard([{"symbol": "^XSP", "residual_pct": r, "horizon_tmin": 200}
-                    for r in (0.2, -0.1, 0.3, 0.0, 0.1)])
+                    for r in (0.2, -0.1, 0.3, 0.0, 0.1) * 10])
     bias, n = scoring.bias_correction("^XSP", 200)
-    assert n == 5
+    assert n == 50
     assert bias == pytest.approx(0.1)  # mean of residuals
 
 
 def test_bias_correction_buckets_by_horizon(fake_scorecard):
     fake_scorecard([{"symbol": "^XSP", "residual_pct": 0.5, "horizon_tmin": 20}]  # short bucket
-                   + [{"symbol": "^XSP", "residual_pct": -0.3, "horizon_tmin": 1500} for _ in range(6)])
-    # short bucket has 1 sample -> None; weekly bucket (<=1950 min) has 6 -> -0.3
+                   + [{"symbol": "^XSP", "residual_pct": -0.3, "horizon_tmin": 1500} for _ in range(60)])
+    # short bucket has 1 sample -> None; weekly bucket (<=1950 min) has 60 -> -0.3
     assert scoring.bias_correction("^XSP", 20) is None
     bias, n = scoring.bias_correction("^XSP", 1500)
     assert bias == pytest.approx(-0.3)
-    assert n == 6
+    assert n == 60
 
 
 def test_bias_correction_symbol_isolated(fake_scorecard):

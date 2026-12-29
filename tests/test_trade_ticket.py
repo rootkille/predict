@@ -258,7 +258,7 @@ def test_skip_message_prices_the_override_not_a_lean(settings_file, paper_file):
     assert "SKIP" in msg
     # word-boundary: "validator clean" contains the substring "lean"
     assert not re.search(r"\blean\b", msg.lower())   # refinement 1
-    assert "overriding" in msg and "/ct at risk" in msg   # refinement 3
+    assert "overriding" in msg and "no live ask" in msg   # refinement 3
     assert "gate ✗" in msg                       # failed gates named, one per line
     assert "tradeable" not in msg               # tag never rides a SKIP
     assert "coin flip — no directional edge" in msg

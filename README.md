@@ -17,6 +17,65 @@ Or manually:
 uv run python -m predict.app
 ```
 
+## Settings for one machine
+
+Copy `env.example` to `.env`. It sets the port, the container name and whether
+this machine may use Telegram. `TELEGRAM_ENABLED=false` stops every Telegram
+call and cannot be undone from the Settings page.
+
+Never run two copies against the same `predictions/` folder.
+
+## Daily routine: learn from new data without fooling yourself
+
+| When | What happens | Who |
+|---|---|---|
+| Every 30 min | Finished forecasts are graded once | automatic |
+| After the close | Learned corrections move at most 5%, and only after 50 graded forecasts for that timeframe | automatic |
+| Friday | Read "Accuracy by timeframe" and the paper results. Change nothing if the label says "Not proven" | you |
+| Monthly | Test ONE change on older days, then on newer days it has not seen. Keep it only if it wins on both | you |
+
+"Not proven" stays until 100 direction calls over 20 trading days, with the low
+end of the interval above 50% and a smaller error than "price does not change".
+If that never happens, drop the direction call and keep the range.
+
+To see the corrected history: `uv run python scripts/migrate_scores.py`
+(report only). Add `--apply` with the app stopped to save it; a backup is made.
+
+## Moving to a new environment
+
+The app needs nothing downloaded in advance. Its measured price ranges are in
+`src/predict/ranges_table.json`, which ships with the code: commit it. Without
+that file the main card shows no time-based ranges.
+
+What git does **not** carry, so copy it by hand if you want to keep it:
+
+| What | Where | If it is missing |
+|---|---|---|
+| Keys and machine settings | `.env` | copy `env.example` and fill it in |
+| Page settings | `settings.json` | defaults are used |
+| Forecast history and grades | `predictions/` | the track record starts from zero |
+
+The history behind the tests is optional and is downloaded, not stored in git:
+
+```bash
+uv run python scripts/fetch_research_data.py          # needs the Alpaca keys in .env
+uv run python scripts/fetch_research_data.py --check  # what is already here
+```
+
+It fills `research_data/` and can be stopped and run again. Then:
+
+| Script | Question |
+|---|---|
+| `backtest_ranges.py --save` | refits the price ranges (uses Yahoo, not this download) |
+| `backtest_hybrid.py` | can a blend of models call direction? run with `uv run --with scikit-learn` |
+| `backtest_strategies.py` | do common option strategies pay on real prices? |
+| `train_lateday.py --save` | refits the 3:30 PM paper signal, about once a year. Run with `uv run --with scikit-learn` |
+
+The 3:30 PM paper signal also needs `src/predict/lateday_model.json` (ships with
+the code, commit it) and the Alpaca keys in `.env`. Its record is
+`predictions/lateday.json`. It never places an order.
+
+
 ## Container (OrbStack) — the live runtime
 
 Cutover completed 2026-12-24: the container is now the ONLY runtime and the

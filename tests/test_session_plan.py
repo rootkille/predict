@@ -103,7 +103,7 @@ def board_stub(monkeypatch):
         "prev_close": 737.8, "last": 741.5, "vwap": 740.2, "open": 739.5})
     monkeypatch.setattr(session, "_today_records", lambda sym: [REC_0930, REC_1000])
     monkeypatch.setattr(quality, "minute_bars", lambda sym, period="1d": None)
-    monkeypatch.setattr(adaptive, "summary", lambda sym=None: {})
+    monkeypatch.setattr(adaptive, "summary", lambda sym=None, t=None: {})
 
 
 def test_board_fills_future_slots_with_plans_not_verdicts(board_stub):
@@ -116,7 +116,9 @@ def test_board_fills_future_slots_with_plans_not_verdicts(board_stub):
     later = by_start["10:30"]
     assert later.get("plan") and not later.get("prediction")
     pl = later["plan"]
-    assert pl["lean"] == "up" and "VWAP 740.2" in pl["trigger"]
+    # price is above VWAP but the drift points down: the arrow is withheld
+    assert pl["lean"] is None and pl["structure"] == "up"
+    assert "VWAP 740.2" in pl["trigger"]
     assert pl["drift_pts"] == -0.2            # latest run: 741.0 - 741.2
     assert pl["as_of"] == "10:01"
     assert pl["p_up_if_persists"] < 0.5       # negative drift scenario
@@ -167,6 +169,8 @@ def test_board_slots_carry_band_and_usd(board_stub):
     b = session.board("^XSP", NOW_1005)
     bands = set()
     for s in b["slots"]:
+        if s["status"] == "done" or s["band_source"] == "issued":
+            continue                                # frozen: see test_fix_spec
         lo, hi = s["band"]
         assert lo < 741.5 < hi                      # anchored on last
         assert s["usd_band"] == round(s["sigma_pts"] * 100)
@@ -273,10 +277,10 @@ def plan_stub(monkeypatch, tmp_path):
     monkeypatch.setattr(feat_mod, "compute_features", lambda data, hz: dict(FIXED_FEATS))
     monkeypatch.setattr(signals, "enrich", lambda s, f, h: {})
     monkeypatch.setattr(adaptive, "apply_to_feats", lambda f, s: {})
-    monkeypatch.setattr(adaptive, "apply_to_prediction", lambda p, s: p)
-    monkeypatch.setattr(adaptive, "summary", lambda s=None: {})
+    monkeypatch.setattr(adaptive, "apply_to_prediction", lambda p, s, t=None: p)
+    monkeypatch.setattr(adaptive, "summary", lambda s=None, t=None: {})
     monkeypatch.setattr(scoring, "score_all", lambda: None)
-    monkeypatch.setattr(scoring, "calibration_stats", lambda: {})
+    monkeypatch.setattr(scoring, "calibration_stats", lambda **k: {})
     monkeypatch.setattr(scoring, "bias_correction", lambda s, t: None)
     monkeypatch.setattr(validate, "validate", lambda parsed, feats: (parsed, []))
     monkeypatch.setattr(telegram, "notify_prediction", lambda rec, fname: None)

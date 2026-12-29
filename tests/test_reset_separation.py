@@ -19,7 +19,7 @@ import pytest
 from predict import scoring
 
 ET = ZoneInfo("America/New_York")
-RESET_AT = "2026-12-24T19:49:38-05:00"
+RESET_AT = "2026-12-23T19:49:38-05:00"
 
 
 OFF = "-05:00"   # score_record compares target_et against a tz-aware now;
@@ -89,8 +89,8 @@ def test_a_pre_reset_prediction_is_not_fed_to_the_controller(pass_run):
 
 
 def test_a_post_reset_prediction_is_fed_to_the_controller(pass_run):
-    out = pass_run(rec("2026-12-25T12:14:36",
-                       target="2026-12-25T16:00:00"))
+    out = pass_run(rec("2026-12-24T12:14:36",
+                       target="2026-12-24T13:00:00"))
     assert out[0].get("pre_reset") is not True
     assert len(pass_run.fed) == 1
     assert out[0]["self_healing"] == {"learned": True}
@@ -103,7 +103,7 @@ def test_an_approximate_grade_is_still_skipped_for_its_own_reason(pass_run,
     from predict import scoring as sc
     monkeypatch.setattr(sc, "actual_price_at",
                         lambda sym, t: (737.84, "latest available (approximate)"))
-    out = pass_run(rec("2026-12-25T12:14:36", target="2026-12-25T16:00:00"))
+    out = pass_run(rec("2026-12-24T12:14:36", target="2026-12-24T13:00:00"))
     assert "approximate" in out[0]["self_healing"]["skipped"]
     assert pass_run.fed == []
 
@@ -118,17 +118,17 @@ def test_the_reset_still_stops_relearning_after_a_reset(pass_run):
     """The separation must not undo the original fix. Records AFTER the epoch
     are fed; the epoch itself is still honoured for everything before it."""
     a = pass_run(rec("2026-12-23T12:14:36"),
-                 rec("2026-12-25T09:00:00", target="2026-12-25T16:00:00"))
+                 rec("2026-12-24T09:00:00", target="2026-12-24T13:00:00"))
     graded = {r["created_at"] for r in a}
     assert "2026-12-23T12:14:36" in graded      # kept
-    assert "2026-12-25T09:00:00" in graded      # kept and learned from
+    assert "2026-12-24T09:00:00" in graded      # kept and learned from
     assert len(pass_run.fed) == 1               # but only one taught it
 
 
 def test_with_no_reset_epoch_everything_is_fed(pass_run, monkeypatch):
     from predict import adaptive
     monkeypatch.setattr(adaptive, "reset_epoch", lambda sym: None)
-    out = pass_run(rec("2026-12-20T12:14:36", target="2026-12-20T16:00:00"))
+    out = pass_run(rec("2026-12-21T12:14:36", target="2026-12-21T16:00:00"))
     assert out[0].get("pre_reset") is not True
     assert len(pass_run.fed) == 1
 
@@ -160,7 +160,7 @@ def test_the_backfill_still_feeds_a_post_reset_entry(pass_run):
     import json
     from predict import config
 
-    r = rec("2026-12-25T09:00:00", target="2026-12-25T16:00:00")
+    r = rec("2026-12-24T09:00:00", target="2026-12-24T13:00:00")
     key_entry = {"symbol": "^XSP", "target_et": r["horizon"]["target_et"],
                  "created_at": r["created_at"], "actual": 737.84,
                  "actual_method": "direct feed", "direction_hit": True}

@@ -72,7 +72,24 @@ def _day(**kw):
     """A record that IS the day — the only kind options.maybe_open will trade.
     Verdict tests keep the 30-minute default, because the premium tenor and the
     slot semantics they assert on are the slot's."""
-    return _rec(day=True, **kw)
+    r = _rec(day=True, **kw)
+    return _quoted(r)
+
+
+def _quoted(r):
+    """Give the record a live quote at its model value. Paper trades need a
+    real ask, so a record without one can no longer open a position."""
+    snap = r["snapshot_at_analysis"]
+    k, m = round(snap["spot"]), r["horizon"]["trading_minutes_ahead"]
+    rows = []
+    for side in ("call", "put"):
+        # a little under model value, so the cost check passes
+        px = round(options.est_premium(snap["spot"], snap["sigma_pct"], m, side) * .85, 2)
+        rows.append({"side": side, "strike": float(k), "bid": round(px - .01, 2),
+                     "ask": px, "volume": 10})
+    r["chain_slice"] = {"expiry": r["horizon"]["target_et"][:10],
+                        "source": "test", "rows": rows}
+    return r
 
 
 # ---------------------------------------------------------------- verdicts
@@ -107,7 +124,7 @@ def test_coinflip_lean_follows_prob(settings_file):
     # the message shows the PRICE OF OVERRIDING instead of a lean side
     line = options.verdict_line(_rec(prob=0.45))
     assert "lean" not in line.lower()
-    assert "overriding" in line and "/ct at risk" in line
+    assert "overriding" in line and "no live ask" in line
 
 
 def test_evaluate_skip_small_move(settings_file):
@@ -281,7 +298,7 @@ def test_check_exits_stopped(settings_file, paper_file, monkeypatch):
     c = closed[0]
     assert c["exit_reason"] == "STOPPED"
     assert c["mark"] < c["premium"]      # thesis gone: worth far less
-    assert c["ret_pct"] < -50
+    assert c["ret_pct"] < -40       # no flat 20% friction on top of the ask any more
 
 
 def test_check_exits_holds_between_levels(settings_file, paper_file, monkeypatch):
@@ -830,7 +847,8 @@ def test_open_stores_the_chain_premium_not_the_model_one(settings_file,
                                                          monkeypatch):
     """The model premium prices a 30-minute tenor no chain sells — roughly 7x
     below the real contract. Settling on it graded real money at risk against
-    a notional, so avg_ret_pct measured nothing. The chain mid is the basis."""
+    a notional, so avg_ret_pct measured nothing. The ASK is the basis: that is
+    what a buyer pays."""
     # sigma wide enough that the 1-sigma gain clears the real contract's cost,
     # so the verdict is not SKIP and a position is actually opened
     rec = _day(prob=0.65, sigma=1.20)
@@ -841,7 +859,7 @@ def test_open_stores_the_chain_premium_not_the_model_one(settings_file,
     pos = options.maybe_open(rec, "predictions/x.json")
     assert pos is not None
     assert pos["premium_source"] == "chain"
-    assert abs(pos["premium"] - 2.075) < 1e-6      # (2.02+2.13)/2 per share
+    assert abs(pos["premium"] - 2.13) < 1e-6       # the ask, per share
     # the tenor estimate is kept alongside for the chain-vs-model comparison,
     # but it is no longer what the position is graded against
     assert pos["model_premium"] == options.evaluate(rec)["premium"]
@@ -849,11 +867,11 @@ def test_open_stores_the_chain_premium_not_the_model_one(settings_file,
     assert pos["chain"]["mid_x100"] == 208
 
 
-def test_open_falls_back_to_the_model_premium_without_a_chain(settings_file,
+def test_no_position_opens_without_a_live_ask(settings_file,
                                                               paper_file):
-    pos = options.maybe_open(_day(prob=0.65), "predictions/x.json")
-    assert pos["premium_source"] == "model"
-    assert pos["premium"] == pos["model_premium"]
+    rec = _day(prob=0.65)
+    del rec["chain_slice"]
+    assert options.maybe_open(rec, "predictions/x.json") is None
 
 
 def test_open_does_not_duplicate_under_concurrent_writers(settings_file,
@@ -1032,7 +1050,7 @@ def test_the_day_flag_is_the_one_the_trading_gate_uses(settings_file, paper_file
     verdict printed as tradeable that cannot open a position is worse than no
     verdict, because the trader acts on the print."""
     for kw, want in ((dict(day=True), True), (dict(day=False), False)):
-        rec = _rec(prob=0.62, **kw)
+        rec = _quoted(_rec(prob=0.62, **kw))
         assert options.evaluate(rec)["is_day"] is want
         opened = options.maybe_open(rec, "predictions/x.json") is not None
         assert opened is want, f"day={want}: flag and gate disagree"
@@ -1059,10 +1077,17 @@ def test_a_day_aimed_at_tomorrow_is_still_a_day_call(settings_file, paper_file):
     that session — which is what ticket.session_of resolves to after the close.
     Putting the created-date test in the predicate would have made the trading
     gate reject exactly the records it exists to trade."""
-    tonight = _rec(prob=0.68, day=True, created="2026-12-24T17:30:00",
-                   target="2026-12-28T16:00:00-05:00", tmin=390)
+    tonight = _quoted(_rec(prob=0.68, day=True, created="2026-12-24T17:30:00",
+                           target="2026-12-28T16:00:00-05:00", tmin=390))
     assert options.evaluate(tonight)["is_day"] is True
-    assert options.maybe_open(tonight, "predictions/tonight.json") is not None
+    # ...but it opens no trade: nobody could fill that quote after the bell
+    assert options.maybe_open(tonight, "predictions/tonight.json") is None
+
+
+def test_no_paper_trade_on_a_contract_that_expires_before_the_target(settings_file, paper_file):
+    r = _day(prob=0.68)
+    r["chain_slice"]["expiry"] = "2026-12-23"
+    assert options.maybe_open(r, "predictions/x.json") is None
 
 
 # ------------------------------------------------------------- HTML safety

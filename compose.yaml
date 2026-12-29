@@ -11,16 +11,19 @@
 services:
   predict:
     build: .
-    container_name: predict
+    container_name: ${PREDICT_CONTAINER:-predict}
     restart: unless-stopped
     ports:
-      - "8777:8777" # LAN URL unchanged: http://192.168.2.66:8777
+      - "${PREDICT_PORT:-8777}:8777"
     environment:
       # oMLX serves on the HOST (:18000). Inside the container "localhost"
       # is the container itself; OrbStack resolves host.docker.internal to
       # the Mac (extra_hosts below keeps this portable to other runtimes).
       OMLX_BASE_URL: http://host.docker.internal:18000/v1
       TZ: America/New_York
+      # "false" stops every Telegram call from this machine, whatever the
+      # Settings page says. Set it in .env where Telegram is blocked.
+      TELEGRAM_ENABLED: ${TELEGRAM_ENABLED:-true}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

@@ -9,6 +9,16 @@ import pytest
 from predict import scoring, stability, tuning
 
 
+@pytest.fixture(autouse=True)
+def _controller_maths(monkeypatch):
+    """These tests are about the controller's maths, so the 50-sample minimum,
+    the smaller step and the one-move-a-day cap are lifted here. The caps have
+    their own tests in test_fix_spec.py."""
+    monkeypatch.setattr(tuning, "MIN_N", 8)
+    monkeypatch.setattr(tuning, "STEP", 0.08)
+    monkeypatch.setattr(tuning, "ONE_MOVE_A_DAY", False)
+
+
 @pytest.fixture
 def tuning_file(tmp_path, monkeypatch):
     p = tmp_path / "tuning_state.json"

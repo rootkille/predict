@@ -52,6 +52,12 @@ CUSUM_H_SIGMAS = 4.0       # trigger threshold
 DRIFT_EXTRA_WIDEN = 1.10   # +10% band width while drift is active
 DRIFT_EXPIRY_UPDATES = 10  # drift stays "active" this many updates after trigger
 HISTORY_LEN = 100
+# Collect from the first grade, apply nothing before this many. On 2026-12-28
+# nine grades moved the volatility scale from 0.89 to 0.61 inside an hour.
+MIN_APPLY_N = 50
+MAX_DAILY_STEP = 0.05      # applied values move at most 5% a day, after the close
+SEEN_LEN = 2000            # outcome keys remembered, so none is counted twice
+DAY_SUFFIX = "#DAY"        # longer horizons learn in their own bucket
 
 DEFAULT_STATE = {
     "band_scale": 1.0,       # raw (pre-shrinkage) multiplier
@@ -64,6 +70,9 @@ DEFAULT_STATE = {
               "active": False, "updates_left": 0, "triggers": 0, "last_trigger": None},
     "history": [],           # newest last; each entry {ts, param, from, to, reason}
     "n_updates": 0,
+    "applied": {"band": 1.0, "sigma": 1.0, "prob": 0.0},
+    "applied_on": None,      # date of the last daily step
+    "seen": [],
 }
 
 
@@ -104,6 +113,15 @@ def _load_all() -> dict:
 
 def _save_all(all_st: dict) -> None:
     atomicio.write_json(STATE, all_st)
+
+
+def _key(symbol: str | None, tmin=None) -> str:
+    """Bucket key. A 30-minute read and a day read are different questions, so
+    past an hour of trading time the evidence goes to SYMBOL#DAY."""
+    key = (symbol or DEFAULT_SYMBOL).upper()
+    if tmin is not None and float(tmin) > 60 and not key.endswith(DAY_SUFFIX):
+        key += DAY_SUFFIX
+    return key
 
 
 def _bucket(all_st: dict, symbol: str | None) -> dict:
@@ -158,7 +176,13 @@ def reset(symbol: str | None = None) -> dict:
     controller silently re-learns the very parameters being discarded)."""
     key = (symbol or DEFAULT_SYMBOL).upper()
     all_st = _load_all()
+    # what is already graded stays counted, so a reset cannot be re-learned
+    seen = (all_st["symbols"].get(key) or {}).get("seen", [])
+    if key + DAY_SUFFIX in all_st["symbols"]:
+        reset(key + DAY_SUFFIX)
+        all_st = _load_all()
     fresh = _fresh_state()
+    fresh["seen"] = seen
     fresh["reset_epoch"] = datetime.now(ET).isoformat(timespec="seconds")
     fresh["history"] = [{
         "ts": datetime.now(ET).isoformat(timespec="seconds"),
@@ -192,32 +216,82 @@ def _log(st: dict, param: str, frm: float, to: float, reason: str) -> None:
 
 # ---------------------------------------------------------------- read APIs (used by analyze)
 
-def get_band_scale(symbol: str | None = None) -> float:
-    """Effective multiplier on the 85%-band half-width (shrunk, drift-aware)."""
-    st = load_state(symbol)
-    scale = _shrink(st["band_scale"], st["n_band"])
-    scale = min(max(scale, BAND_MIN), BAND_MAX)
+def _applying(st: dict, count: str) -> bool:
+    return st.get(count, 0) >= MIN_APPLY_N
+
+
+def get_band_scale(symbol: str | None = None, tmin=None) -> float:
+    """Multiplier on the 85%-band half-width. Neutral until MIN_APPLY_N."""
+    st = load_state(_key(symbol, tmin))
+    if not _applying(st, "n_band"):
+        return 1.0
+    scale = st["applied"]["band"]
     if st.get("drift", {}).get("active"):
-        scale = min(scale * DRIFT_EXTRA_WIDEN, BAND_MAX)
-    return round(scale, 4)
+        scale *= DRIFT_EXTRA_WIDEN
+    return round(min(max(scale, BAND_MIN), BAND_MAX), 4)
 
 
-def get_sigma_scale(symbol: str | None = None) -> float:
-    st = load_state(symbol)
-    return round(min(max(_shrink(st["sigma_scale"], st["n_sigma"]), SIGMA_MIN), SIGMA_MAX), 4)
+def get_sigma_scale(symbol: str | None = None, tmin=None) -> float:
+    st = load_state(_key(symbol, tmin))
+    if not _applying(st, "n_sigma"):
+        return 1.0
+    return round(min(max(st["applied"]["sigma"], SIGMA_MIN), SIGMA_MAX), 4)
 
 
-def get_prob_bias(symbol: str | None = None) -> float:
-    st = load_state(symbol)
-    if st["n_prob"] < PROB_MIN_N:
-        return 0.0
-    return round(_shrink(st["prob_bias"], st["n_prob"], prior=0.0), 4)
+def get_prob_bias(symbol: str | None = None, tmin=None) -> float:
+    st = load_state(_key(symbol, tmin))
+    return round(st["applied"]["prob"], 4) if _applying(st, "n_prob") else 0.0
 
 
-def summary(symbol: str | None = None) -> dict:
+def roll_daily(now: datetime | None = None) -> dict:
+    """Move the APPLIED values one capped step toward what was learned.
+
+    Once per trading day, after the close. Within a session the correction is
+    constant, so a run of quiet slots cannot retune the next one."""
+    now = now or datetime.now(ET)
+    d = now.date()
+    if not config.is_trading_day(d) or \
+            now.hour * 60 + now.minute < config.session_close_min(d):
+        return {}
+    if not STATE.exists():
+        return {}                 # nothing learned yet, nothing to move
+    moved: dict = {}
+
+    def _apply(all_st: dict) -> dict:
+        all_st = _migrate(all_st)
+        for key in list(all_st["symbols"]):
+            st = _bucket(all_st, key)
+            if st.get("applied_on") == d.isoformat():
+                continue
+            st["applied_on"] = d.isoformat()
+            for name, raw, count in (("band", "band_scale", "n_band"),
+                                     ("sigma", "sigma_scale", "n_sigma"),
+                                     ("prob", "prob_bias", "n_prob")):
+                if not _applying(st, count):
+                    continue
+                old = st["applied"][name]
+                want = _shrink(st[raw], st[count], 0.0 if name == "prob" else 1.0)
+                cap = MAX_DAILY_STEP if name == "prob" else old * MAX_DAILY_STEP
+                new = round(old + min(max(want - old, -cap), cap), 4)
+                if new != old:
+                    st["applied"][name] = new
+                    moved.setdefault(key, {})[name] = [old, new]
+                    _log(st, f"applied_{name}", old, new,
+                         f"daily step toward {want:.3f} (n={st[count]})")
+            st["history"] = st.get("history", [])[-HISTORY_LEN:]
+        return all_st
+
+    atomicio.update_json(STATE, _apply, _empty())
+    return moved
+
+
+def summary(symbol: str | None = None, tmin=None) -> dict:
+    symbol = _key(symbol, tmin)
     st = load_state(symbol)
     return {
-        "symbol": (symbol or DEFAULT_SYMBOL).upper(),
+        "symbol": symbol,
+        "min_apply_n": MIN_APPLY_N,
+        "applying": any(_applying(st, k) for k in ("n_band", "n_sigma", "n_prob")),
         "band_scale_applied": get_band_scale(symbol),
         "sigma_scale_applied": get_sigma_scale(symbol),
         "prob_bias_applied": get_prob_bias(symbol),
@@ -250,8 +324,35 @@ def update(score: dict) -> dict:
     spot_at_analysis, actual, and the source record's features (passed via
     score["_pred_sigma_pct"] set by scoring.score_all).
     Returns a dict describing every change made (for the audit log).
+
+    ONE OUTCOME COUNTS ONCE. The :00/:30 score pass (a subprocess) and the
+    analysis that starts in the same minute both call score_all(). The
+    scorecard merge dropped the second grade, but the controller had already
+    learned from both. The key check and the update share one locked write.
     """
-    st = load_state(score.get("symbol"))
+    bucket = _key(score.get("symbol"), score.get("horizon_tmin"))
+    ident = "|".join(str(score.get(k) or "") for k in ("target_et", "created_at"))
+    result: dict = {}
+
+    def _apply(all_st: dict) -> dict:
+        result.clear()
+        all_st = _migrate(all_st)
+        st = _bucket(all_st, bucket)
+        if ident != "|" and ident in st["seen"]:
+            result["duplicate"] = "already counted"
+            return all_st
+        result.update(_learn(st, score))
+        if ident != "|":
+            st["seen"] = (st["seen"] + [ident])[-SEEN_LEN:]
+        st["history"] = st.get("history", [])[-HISTORY_LEN:]
+        return all_st
+
+    atomicio.update_json(STATE, _apply, _empty())
+    return dict(result)
+
+
+def _learn(st: dict, score: dict) -> dict:
+    """Fold one outcome into the RAW learned values of one bucket, in place."""
     changes = {}
 
     # 1) band scale — ACI multiplicative update (asymmetric: widen fast)
@@ -323,8 +424,11 @@ def update(score: dict) -> dict:
                 d["active"] = False
                 changes["drift"] = "drift window expired — returning to normal band scale"
                 _log(st, "drift", 1, 0, "drift window expired")
-        if (d["cusum_pos"] > CUSUM_H_SIGMAS * s or d["cusum_neg"] > CUSUM_H_SIGMAS * s) and not d.get("active"):
-            direction = "upward" if d["cusum_pos"] > 0 else "downward"
+        if (d["cusum_pos"] > CUSUM_H_SIGMAS * s or d["cusum_neg"] < -CUSUM_H_SIGMAS * s) and not d.get("active"):
+            # cusum_neg is clamped to <= 0, so the old test for it being ABOVE
+            # +H could never pass: a downward drift was never reported.
+            direction = ("upward" if d["cusum_pos"] > CUSUM_H_SIGMAS * s
+                         else "downward")
             d["active"] = True
             d["updates_left"] = DRIFT_EXPIRY_UPDATES
             d["triggers"] = d.get("triggers", 0) + 1
@@ -335,7 +439,6 @@ def update(score: dict) -> dict:
             _log(st, "drift", 0, 1, f"CUSUM trigger {direction}; temp widening active")
 
     st["n_updates"] = st.get("n_updates", 0) + 1
-    save_state(st, score.get("symbol"))
     return changes
 
 
@@ -347,6 +450,8 @@ def apply_to_feats(feats: dict, symbol: str | None = None) -> dict:
     so the LLM, the bands, and the guardrails all share one calibrated view.
     Returns notes describing what was applied."""
     notes = {}
+    tmin = (feats.get("horizon") or {}).get("trading_minutes_ahead")
+    symbol = _key(symbol, tmin)
     bs, ss = get_band_scale(symbol), get_sigma_scale(symbol)
     sigma = feats.get("horizon_sigma_pct")
     if sigma:
@@ -359,21 +464,24 @@ def apply_to_feats(feats: dict, symbol: str | None = None) -> dict:
         s = feats["horizon_sigma_pct"] / 100.0
         feats["bands"] = {
             "one_sigma": [round(center * (1 - s), 2), round(center * (1 + s), 2)],
-            "eighty_five": [round(center * (1 - 1.44 * s), 2), round(center * (1 + 1.44 * s), 2)],
+            # bs was computed and announced but never multiplied in
+            "eighty_five": [round(center * (1 - 1.44 * bs * s), 2), round(center * (1 + 1.44 * bs * s), 2)],
             "two_sigma": [round(center * (1 - 2 * s), 2), round(center * (1 + 2 * s), 2)],
         }
+        feats["band_scale"] = bs
         if abs(bs - 1.0) > 0.01:
-            notes["band"] = f"85% band will be widened x{bs} (learned from scored history)"
-        if load_state(symbol).get("drift", {}).get("active"):
+            notes["band"] = f"85% band scaled x{bs} (learned from scored history)"
+        if bs != 1.0 and load_state(symbol).get("drift", {}).get("active"):
             notes["drift"] = "REGIME DRIFT active — extra widening applied to all bands"
     return notes
 
 
-def apply_to_prediction(parsed: dict | None, symbol: str | None = None) -> dict | None:
+def apply_to_prediction(parsed: dict | None, symbol: str | None = None,
+                        tmin=None) -> dict | None:
     """Apply the learned prob_up bias (logit shift). Runs before validation."""
     if not parsed or parsed.get("prob_up") is None:
         return parsed
-    bias = get_prob_bias(symbol)
+    bias = get_prob_bias(symbol, tmin)
     if abs(bias) < 0.01:
         return parsed
     z = _logit(float(parsed["prob_up"])) + bias

@@ -18,11 +18,14 @@ import pytest
 from predict import analyze as analyze_mod
 from predict import scoring
 
+# real sessions only: a weekend target is not graded
+SESSIONS = ["2026-12-01", "2026-12-02", "2026-12-03", "2026-12-04",
+            "2026-12-07", "2026-12-08"]
 FIXED_FEATS = {"spot": 740.0, "sigma_pct": 0.5, "atr_pct": 0.4}
 
 
 def entry(day, *, dirn="up", hit=True, method="direct feed"):
-    return {"symbol": "^XSP", "target_et": f"{day}T16:00:00-05:00",
+    return {"symbol": "^XSP", "target_et": f"{day}T12:00:00-05:00",
             "actual_method": method, "direction_hit": hit,
             "actual_dir": dirn, "point_error_pct": 0.2,
             "naive_error_pct": 0.2, "brier": 0.1, "in_85": True,
@@ -92,7 +95,7 @@ def test_the_thin_hint_comes_before_the_ones_it_qualifies(monkeypatch):
 
 
 def test_a_wide_spread_raises_no_thin_hint(monkeypatch):
-    days = [f"2026-12-{d:02d}" for d in range(1, scoring.THIN_SAMPLE_DAYS + 1)]
+    days = SESSIONS[:scoring.THIN_SAMPLE_DAYS]
     s = stats_for(days, monkeypatch)
     assert s["days"] == scoring.THIN_SAMPLE_DAYS
     assert not [h for h in s["correction_hints"] if "market day" in h]
@@ -143,7 +146,7 @@ def test_the_prompt_names_no_spread_when_there_is_none(monkeypatch):
 
 
 def test_a_wide_spread_still_reports_the_numbers(monkeypatch):
-    days = [f"2026-12-{d:02d}" for d in range(1, 7)]
+    days = SESSIONS[:6]
     s = stats_for(days, monkeypatch)
     p = brief(s)
     assert "over 6 market day(s)" in p

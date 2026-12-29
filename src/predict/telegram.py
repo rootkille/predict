@@ -32,6 +32,11 @@ ET = ZoneInfo("America/New_York")
 
 
 def _post(method: str, payload: dict):
+    # The switch lives HERE, at the only function that opens a socket. It used
+    # to be checked in _send_ret alone, so "off" still polled getUpdates every
+    # 15 seconds for fill commands and resolved chat names from Settings.
+    if not settings.tg_enabled():
+        return None
     token = settings.tg_token()
     if not token:
         return None
@@ -441,7 +446,7 @@ def fmt_ticket(t: dict) -> str:
     if b.get("action") == "quote":
         lines.append(
             f"💵 <b>BID</b> work a limit at <b>${b['limit_x100'] / 100:.2f}</b>"
-            f"/ct — mid ${b['mid_x100'] / 100:.2f}, spread {b.get('spread_pct')}% "
+            f" (${b['limit_x100']} per contract) — mid ${b['mid_x100'] / 100:.2f}, spread {b.get('spread_pct')}% "
             f"<i>(never above ${b['never_above_x100'] / 100:.2f})</i>")
         lines.append(f"　{_esc(b.get('expiry'))} <b>{_esc(b.get('strike'))}"
                      f"{(side or 'C')[0]}</b> · quoted {_esc(_hhmm(b.get('quoted_at')))}")
@@ -455,17 +460,17 @@ def fmt_ticket(t: dict) -> str:
         if x.get("out_by_date") and x["out_by_date"] != ticket_mod.now_day(t):
             out_by += f" {_esc(x['out_by_date'][5:])}"
         lines.append(
-            f"🔔 <b>SELL</b> at <b>${x['tp_value_x100'] / 100:.2f}</b>/ct when "
+            f"🔔 <b>SELL</b> at <b>${x['tp_value_x100'] / 100:.2f}</b> when "
             f"spot ≥ {_esc(x['take_profit'])} · <b>CUT</b> at "
             f"${x['cut_value_x100'] / 100:.2f} when spot ≤ {_esc(x['cut'])} · "
             f"OUT BY {out_by}")
         lines.append(
-            f"　win <b>${x['profit_x100'] / 100:.2f}</b> / lose "
-            f"${x['loss_x100'] / 100:.2f} ({_esc(x['reward_risk'])}:1) · "
+            f"　win <b>${x['profit_x100']}</b> / lose "
+            f"${x['loss_x100']} per contract ({_esc(x['reward_risk'])}:1) · "
             f"breakeven {_esc(x['breakeven_move'])} pts")
         lines.append(
-            f"　<i>worst case −${x['max_loss_x100'] / 100:.2f}/ct "
-            f"(premium + ${x['friction_x100'] / 100:.2f} friction) — "
+            f"　<i>worst case −${x['max_loss_x100']} per contract "
+            f"(the ask + commission) — "
             f"not risk free</i>")
     elif x.get("action") == "plan":
         lines.append(f"🔔 <b>EXIT</b> at {_esc(x['take_profit'])} · cut "

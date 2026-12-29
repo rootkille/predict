@@ -185,6 +185,9 @@ def direction(symbol: str, rec: dict | None, consensus: dict,
         return out
 
     out["prob_up"] = round(float(prob), 3)
+    if (rec.get("prediction") or {}).get("direction_conflict"):
+        out["reasons"].append("the probability and the price target point "
+                              "opposite ways — no direction")
     p = float(prob)
 
     # --- the tape has to agree, or the day thesis is contradicted -----------
@@ -446,7 +449,16 @@ def exit_plan(side: str, spot: float | None, sigma_pct: float | None,
     profit_x100 = tp_value_x100 - limit_x100 - friction_x100
     loss_x100 = limit_x100 - cut_value_x100 + friction_x100
     # the worst case is not the cut: it is the contract going to zero
-    max_loss_x100 = limit_x100 + friction_x100
+    # priced at the ASK, because that is what a fill can cost; the ask already
+    # contains the entry spread
+    from .options import max_loss_usd
+    ask_x100 = bid_out.get("ask_x100") or limit_x100
+    max_loss_x100 = round(max_loss_usd(ask_x100 / 100.0, comm_x100))
+    strike = bid_out.get("strike")
+    breakeven = None
+    if strike is not None:
+        ask = ask_x100 / 100.0
+        breakeven = round(float(strike) + ask if call else float(strike) - ask, 2)
 
     out.update({
         "limit_x100": limit_x100,
@@ -455,6 +467,7 @@ def exit_plan(side: str, spot: float | None, sigma_pct: float | None,
         "profit_x100": profit_x100,
         "loss_x100": loss_x100,
         "max_loss_x100": max_loss_x100,
+        "breakeven_price": breakeven,
         "friction_x100": friction_x100,
         "reward_risk": (round(profit_x100 / loss_x100, 2)
                         if loss_x100 and loss_x100 > 0 else None),
@@ -610,6 +623,7 @@ def build(symbol: str, now: datetime | None = None,
     rec_spot = feats.get("spot") or snap.get("spot")
     sigma_pct = feats.get("horizon_sigma_pct") or snap.get("sigma_pct")
     t["sigma_pct"] = sigma_pct
+    t["sigma_minutes"] = (rec.get("horizon") or {}).get("trading_minutes_ahead")
     t["spot_as_of"] = rec.get("created_at")
 
     # The strike you buy and the levels you exit at are a function of the
@@ -684,7 +698,32 @@ def build(symbol: str, now: datetime | None = None,
     if t["exit"].get("action") != "plan":
         t["reasons"].extend(t["exit"]["reasons"])
 
-    if d["action"] != "SKIP" and b["action"] == "quote":
+    # --- is the price current? ---------------------------------------------
+    # A 30-minute call on a 15-minute-old price is half over before it starts.
+    # Only asked while the market is open; overnight the last bar is the price.
+    age = limit = None
+    if "market" not in t and now.hour * 60 + now.minute >= config.MARKET_OPEN_MIN:
+        from . import quality as quality_mod
+        try:
+            limit = float(settings_mod.load()["predict"]["price_max_age_sec"])
+        except Exception:
+            limit = 60.0
+        age = quality_mod.price_age_sec(symbol, now)
+        t["price_delayed"] = age is None or age > limit
+        try:
+            q_age = (now - datetime.fromisoformat(chain["fetched_at"])).total_seconds()
+            t["quote_fetched_sec_ago"] = round(max(q_age, 0.0))
+        except Exception:
+            pass
+    t["price_age_sec"] = age
+    if t.get("price_delayed"):
+        t["reasons"].append(
+            "price delayed — the newest price is "
+            + (f"{age:.0f} seconds old" if age is not None else "unavailable")
+            + f" and the limit is {limit:.0f}")
+
+    if d["action"] != "SKIP" and b["action"] == "quote" \
+            and not t.get("price_delayed") and "market" not in t:
         t["tradable"] = True
         x = t["exit"]
         # Does the move the model actually claims pay for the trade? The
@@ -764,7 +803,7 @@ def ticket_line(t: dict) -> str:
                         if t.get("max_loss_pct_of_account") is not None else ""
             line4 = (f"        win ${x['profit_x100']} / lose ${x['loss_x100']} "
                      f"→ {x['reward_risk']}:1 · worst case −${x['max_loss_x100']}/ct "
-                     f"(premium ${x['limit_x100']} + ${x['friction_x100']} friction)"
+                     f"(the ask + commission)"
                      f"{acct_note} · breakeven {x['breakeven_move']} pts")
         else:
             # points are known, dollars are not — the contract is unpriced

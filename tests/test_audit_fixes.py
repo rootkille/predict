@@ -91,7 +91,7 @@ def sym_state(tmp_path, monkeypatch):
 def test_controller_state_is_per_symbol(sym_state):
     adaptive.update({"symbol": "^XSP", "in_85": False, "residual_pct": 0.8})
     adaptive.update({"symbol": "^XSP", "in_85": False, "residual_pct": 0.8})
-    assert adaptive.get_band_scale("^XSP") > 1.0
+    assert adaptive.load_state("^XSP")["band_scale"] > 1.0
     # a different symbol must NOT inherit ^XSP's learned widening
     assert adaptive.get_band_scale("NVDA") == pytest.approx(1.0)
     assert adaptive.load_state("NVDA")["n_band"] == 0

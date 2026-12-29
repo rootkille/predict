@@ -117,11 +117,14 @@ def test_no_sigma_means_no_cover_claim_rather_than_a_zero(wired):
     assert c["covers"] is False
 
 
-def test_the_market_iv_comes_from_the_chain_not_from_the_model(wired):
+def test_the_market_iv_comes_from_the_quote_not_from_the_model(wired, monkeypatch):
+    """Solved from the bid and ask, never copied from the chain's IV column."""
+    from predict import options
+    monkeypatch.setattr(options, "market_iv", lambda *a, **k: {"iv_pct": 6.6})
     wired["tk"] = tk(action="CALL", side="CALL")
     out = analysis.build("^XSP")
-    assert out["charge"]["CALL"]["market_iv_pct"] == 8.19
-    assert out["vol"]["sides"]["CALL"]["market_iv_pct"] == 8.19
+    assert out["charge"]["CALL"]["market_iv_pct"] == 6.6
+    assert out["vol"]["sides"]["CALL"]["market_iv_pct"] == 6.6
 
 
 def test_an_app_forecast_above_the_market_is_not_offered_as_a_discount(wired):
@@ -135,7 +138,9 @@ def test_an_app_forecast_above_the_market_is_not_offered_as_a_discount(wired):
     assert "you pay the market's IV" in note
 
 
-def test_a_forecast_within_a_point_of_the_market_is_called_what_it_is(wired):
+def test_a_forecast_within_a_point_of_the_market_is_called_what_it_is(wired, monkeypatch):
+    from predict import options
+    monkeypatch.setattr(options, "market_iv", lambda *a, **k: {"iv_pct": 8.19})
     # 0.1588% x sqrt(252) = 2.52 ... pick sigma so the annualized figure
     # lands within 1pp of the 8.19 the fixture quotes.
     wired["tk"] = tk(action="CALL", side="CALL", sigma_pct=0.52)

@@ -187,8 +187,8 @@ def build_briefing(symbol: str, collected: dict, feats: dict,
 
     # --- self-healing controller state (already baked into the numbers above) ---
     try:
-        ad = adaptive.summary(symbol)
-        if ad["n_updates"] > 0:
+        ad = adaptive.summary(symbol, h.get("trading_minutes_ahead"))
+        if ad["applying"]:
             parts.append("\n## Self-calibration (already applied to the numbers above — respect it)")
             parts.append(f"  band scale x{ad['band_scale_applied']} (from {ad['n_band']} graded) | "
                          f"sigma scale x{ad['sigma_scale_applied']} (from {ad['n_sigma']}) | "
@@ -348,13 +348,17 @@ def parse_scenarios(report: str, valid_slots: list[str]) -> list[dict] | None:
     return out or None
 
 
-def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
+def analyze(symbol: str, horizon: str, mode: str = "live",
+            trigger: str = "manual") -> dict:
     """Full pipeline: score-due -> collect -> quality -> features -> LLM -> validate -> store.
 
     mode: "live" (default) samples at temperature with conditional re-reads
     near verdict boundaries; "audit" forces greedy decoding (temperature 0,
     fixed seed) and skips re-sampling, so the read is reproducible from the
     record's stored provenance."""
+    # trigger: "scheduled" or "manual". Only scheduled forecasts count in the
+    # headline record: a re-run on the same window would score one move twice.
+
     # 0) score any predictions whose horizon has passed (keeps calibration fresh)
     try:
         scoring.score_all()
@@ -416,7 +420,9 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
     # 3) LLM analysis with quality + calibration context
     calib = None
     try:
-        calib = scoring.calibration_stats()
+        calib = scoring.calibration_stats(
+            horizon=scoring.horizon_bucket(hz.get("trading_minutes_ahead")),
+            symbol=symbol.upper())
     except Exception:
         pass
     briefing = build_briefing(symbol, collected, feats, quality_report, calib, signal_notes)
@@ -430,6 +436,13 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
 
     report = llm.chat(SYSTEM_PROMPT, briefing, temperature=temperature, seed=seed)
     parsed = parse_prediction(report)
+    # An unreadable answer used to store an empty forecast AND mark the slot
+    # covered, so nothing retried it: the slot was silently lost. Ask once more.
+    if not parsed or parsed.get("prob_up") is None:
+        again = llm.chat(SYSTEM_PROMPT, briefing, temperature=temperature, seed=seed)
+        reparsed = parse_prediction(again)
+        if reparsed:
+            report, parsed = again, reparsed
 
     # 3z) conditional multi-sample: P(up) is a SAMPLED estimate. Re-read only
     #     where a single noisy draw could flip the verdict category (near a
@@ -463,11 +476,12 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
 
     # 3a) self-healing: learned prob_up calibration (logit-space bias)
     try:
-        parsed = adaptive.apply_to_prediction(parsed, symbol.upper())
+        parsed = adaptive.apply_to_prediction(
+            parsed, symbol.upper(), hz.get("trading_minutes_ahead"))
     except Exception:
         pass
 
-    # 3b) learned residual bias correction (needs >=5 scored samples in bucket)
+    # 3b) learned residual bias correction (needs MIN_LEARN_N scored samples)
     bias_info = None
     try:
         bc = scoring.bias_correction(symbol.upper(), hz.get("trading_minutes_ahead"))
@@ -489,6 +503,7 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
     record = {
         "symbol": symbol.upper(),
         "horizon_input": horizon,
+        "trigger": trigger,
         "horizon": hz,
         # Naive, but NEW YORK wall clock. Every consumer of created_at assumes
         # that: app.py, session.py and scoring.py each do
@@ -517,7 +532,8 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
         # real near-ATM bid/ask slice (None when the chain fetch failed —
         # the model-premium path must survive its absence)
         "chain_slice": collected.get("chain_slice"),
-        "adaptive": {"applied": adapt_notes, "state": adaptive.summary(symbol.upper())},
+        "adaptive": {"applied": adapt_notes, "state": adaptive.summary(
+            symbol.upper(), hz.get("trading_minutes_ahead"))},
         "calibration_at_analysis": calib,
         "report_markdown": report,
         "model": llm.detect_model(),
@@ -543,6 +559,18 @@ def analyze(symbol: str, horizon: str, mode: str = "live") -> dict:
         stability.stabilize_prob(record)
     except Exception:
         pass
+
+    # 3c-bis) one direction, from the final probability. Nothing after this
+    #     line may change prob_up, the point or the direction.
+    try:
+        from . import settings as settings_mod
+        ps = settings_mod.load()["predict"]
+        up_min, down_max = ps["direction_up_min"], ps["direction_down_max"]
+    except Exception:
+        up_min, down_max = 0.55, 0.45
+    record["validation_flags"] = (record.get("validation_flags") or []) + \
+        validate.resolve_direction(record.get("prediction"), feats.get("spot"),
+                                   up_min, down_max)
 
     # options verdict (CALL/PUT/SKIP) — stored on the record, drives the
     # Telegram verdict line and the paper-trading loop. Position-aware: the

@@ -185,7 +185,7 @@ def run_day_call(now_et: datetime | None = None, source: str = "auto",
         try:
             if not claim_slot(symbol, key):
                 continue                      # already made today
-            rec = analyze.analyze(symbol, "close")
+            rec = analyze.analyze(symbol, "close", trigger="scheduled")
             p = rec.get("prediction") or {}
             sig = rec.get("options_signal") or {}
             out.append(
@@ -212,6 +212,40 @@ def run_day_call(now_et: datetime | None = None, source: str = "auto",
     return out
 
 
+# ---------------------------------------------------------------- slot log
+# Why a slot has no forecast: the app was off, or the attempt failed. Without
+# this, every gap read "no forecast was made", including hours before the app
+# was started.
+
+def _slot_log():
+    return config.DATA_DIR / "slot_log.json"
+
+
+def note_slot(symbol: str, key: str, error: str | None = None) -> None:
+    from . import atomicio
+    name = f"{symbol.upper()}|{key}"
+
+    def _apply(d):
+        d = d if isinstance(d, dict) else {}
+        d[name] = error or d.get(name) or ""
+        return dict(sorted(d.items(), key=lambda kv: kv[0].split("|")[-1])[-400:])
+
+    try:
+        cur = atomicio.read_json_or_default(_slot_log(), {})
+        if isinstance(cur, dict) and name in cur and (not error or cur[name] == error):
+            return                              # nothing new; skip the write
+        atomicio.update_json(_slot_log(), _apply, {})
+    except Exception:
+        pass
+
+
+def slot_note(symbol: str, key: str) -> str | None:
+    """None = the app was not running; "" = running; else the failure."""
+    from . import atomicio
+    d = atomicio.read_json_or_default(_slot_log(), {})
+    return d.get(f"{symbol.upper()}|{key}") if isinstance(d, dict) else None
+
+
 # ---------------------------------------------------------------- the tick
 
 def run_due(now_et: datetime | None = None, source: str = "auto") -> list[str]:
@@ -234,12 +268,13 @@ def run_due(now_et: datetime | None = None, source: str = "auto") -> list[str]:
     for entry in watchlist.enabled():
         symbol = entry["symbol"]
         horizon = entry.get("horizon") or "30m"
+        note_slot(symbol, key)
         try:
             if slot_covered(symbol, horizon, ss):
                 continue  # the other scheduler (or a manual click) covered it
             if not claim_slot(symbol, key):
                 continue  # claimed moments ago by the other scheduler
-            rec = analyze.analyze(symbol, horizon)
+            rec = analyze.analyze(symbol, horizon, trigger="scheduled")
             p = rec.get("prediction") or {}
             sig = rec.get("options_signal") or {}
             out.append(
@@ -257,6 +292,9 @@ def run_due(now_et: datetime | None = None, source: str = "auto") -> list[str]:
                 _lock_path(symbol, key).unlink()
             except Exception:
                 pass
+            from . import llm
+            note_slot(symbol, key, str(e) if isinstance(e, llm.ModelError)
+                      else "the forecast failed (see the log)")
             out.append(f"[{now_et:%H:%M:%S} ET] {source} {symbol} "
                        f"prediction FAILED: {e}")
             if (symbol, key) not in _alerted:

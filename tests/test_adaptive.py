@@ -118,8 +118,9 @@ def test_prob_bias_goes_negative_on_repeated_overconfidence(state_file):
         # predict 0.95 up, market goes down every time
         adaptive.update(_score(in_85=True, actual=731.0, spot=733.0,
                                resid=0.3, prob_up=0.95))
-    bias = adaptive.get_prob_bias()
+    bias = adaptive.load_state()["prob_bias"]
     assert bias < 0
+    assert adaptive.get_prob_bias() == 0.0      # learned, not applied: n < 50
     assert abs(bias) <= adaptive.PROB_BIAS_CLIP
 
 
@@ -127,6 +128,9 @@ def test_apply_to_prediction_uses_bias(state_file):
     for _ in range(12):
         adaptive.update(_score(in_85=True, actual=731.0, spot=733.0,
                                resid=0.3, prob_up=0.95))
+    st = adaptive.load_state()
+    st["n_prob"], st["applied"]["prob"] = adaptive.MIN_APPLY_N, -0.2
+    adaptive.save_state(st)
     pred = {"prob_up": 0.95, "point_prediction": 733.0}
     adaptive.apply_to_prediction(pred)
     assert pred["prob_up"] < 0.95
@@ -148,6 +152,7 @@ def test_drift_widening_expires(state_file):
     st = adaptive.load_state()
     st["drift"]["active"] = True
     st["drift"]["updates_left"] = 1
+    st["n_band"] = adaptive.MIN_APPLY_N
     adaptive.save_state(st)
     # wide scale while active
     assert adaptive.get_band_scale() > 1.0
@@ -168,13 +173,12 @@ def test_no_drift_on_random_residuals(state_file):
 
 def test_apply_to_feats_scales_sigma_and_bands(state_file):
     st = adaptive.load_state()
-    st["sigma_scale"] = 1.5
-    st["n_sigma"] = 100  # defeat shrinkage for the test
+    st["applied"]["sigma"] = 1.4
+    st["n_sigma"] = 100
     adaptive.save_state(st)
     feats = {"spot": 700.0, "horizon_sigma_pct": 0.4}
     notes = adaptive.apply_to_feats(feats)
-    # shrinkage applies even at n=100: weight = 100/(100+15)
-    scale = 1 + 0.5 * 100 / 115
+    scale = 1.4
     assert feats["horizon_sigma_pct"] == pytest.approx(0.4 * scale, abs=0.005)
     s = feats["horizon_sigma_pct"] / 100
     lo, hi = feats["bands"]["one_sigma"]

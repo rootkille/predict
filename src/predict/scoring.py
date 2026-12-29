@@ -25,7 +25,7 @@ SCORECARD = config.DATA_DIR / "scorecard.json"
 # got parsed as a prediction record.
 STATE_FILES = frozenset({
     "scorecard.json", "adaptive_state.json", "settings.json", "watchlist.json",
-    "paper_positions.json", "tuning_state.json",
+    "paper_positions.json", "tuning_state.json", "slot_log.json", "lateday.json",
 })
 
 
@@ -185,9 +185,11 @@ def _daily_close(symbol: str, target: datetime) -> float | None:
         if target < close_et:
             return None
         try:
-            return round(float(row["Close"]), 2)
+            close = float(row["Close"])
         except Exception:
             return None
+        # the feed can list a session before it has the close; NaN is no price
+        return round(close, 2) if close == close else None
     return None
 
 
@@ -213,6 +215,43 @@ def _lean_delta(rec: dict, sig: dict) -> tuple[float, str]:
 
 
 # ---------------------------------------------------------------- scoring
+
+# Nothing learned from grades is applied before this many. Same number as the
+# controller's, imported rather than retyped.
+from .adaptive import MIN_APPLY_N as MIN_LEARN_N  # noqa: E402
+
+
+def target_was_open(target) -> bool:
+    """Did the exchange have a tape at this target time?
+
+    2026-12-25 was graded: the forecast was stored while the calendar lacked
+    that holiday, and the grader then found the nearest earlier bar and called
+    it the answer. The close itself counts as open; 14:00 on a 13:00 half day
+    does not."""
+    try:
+        t = datetime.fromisoformat(target) if isinstance(target, str) else target
+        t = t.replace(tzinfo=ET) if t.tzinfo is None else t.astimezone(ET)
+    except Exception:
+        return False
+    if not config.is_trading_day(t.date()):
+        return False
+    m = t.hour * 60 + t.minute
+    return config.MARKET_OPEN_MIN <= m <= config.session_close_min(t.date())
+
+
+def horizon_bucket(tmin) -> str:
+    """30-minute, day and longer forecasts are never scored together."""
+    if tmin is None:
+        return "other"
+    t = float(tmin)
+    return ("intraday_short" if t <= 60 else "intraday" if t <= 390
+            else "weekly" if t <= 390 * 5 else "longer")
+
+
+HORIZON_NAMES = {"intraday_short": "30-minute", "intraday": "Day (close)",
+                 "weekly": "Up to 1 week", "longer": "Over 1 week",
+                 "other": "Unknown"}
+
 
 def verdict_fields(prob_up, spot, actual) -> dict:
     """The verdict the CALL/PUT gate WOULD have issued, graded on the outcome.
@@ -284,6 +323,8 @@ def score_record(rec: dict) -> dict | None:
     now = datetime.now(ET)
     if now < target:
         return None  # not due yet
+    if not target_was_open(target):
+        return {"error": "excluded — the market was closed at the target time"}
 
     pred = rec.get("prediction") or {}
     spot = (rec.get("snapshot_at_analysis") or {}).get("spot")
@@ -303,6 +344,8 @@ def score_record(rec: dict) -> dict | None:
         "actual_method": method,
         "spot_at_analysis": spot,
         "scored_at": now.isoformat(timespec="seconds"),
+        "trigger": rec.get("trigger"),
+        "prob_up": pred.get("prob_up"),
     }
 
     pp = pred.get("point_prediction")
@@ -361,7 +404,8 @@ def score_record(rec: dict) -> dict | None:
             pts * delta * 100 - prem * (1 + sig.get("cost_pct", 20.0) / 100.0))
 
     direction = pred.get("direction")
-    if direction and spot:
+    # "none" is an abstention: neither right nor wrong
+    if direction and direction != "none" and spot:
         move_pct = (actual / spot - 1.0) * 100.0
         # deadband: a sub-±0.05% tape is FLAT, not a direction. Stored on the
         # entry so the message can explain a dir ✗ on a 2-cent move as a
@@ -491,6 +535,10 @@ def score_all() -> list[dict]:
             vf = verdict_fields((rec.get("prediction") or {}).get("prob_up"),
                                 entry.get("spot_at_analysis"),
                                 entry.get("actual"))
+            # derived copies for the per-horizon record; the forecast itself
+            # is never edited
+            vf["prob_up"] = (rec.get("prediction") or {}).get("prob_up")
+            vf["trigger"] = rec.get("trigger")
             missing = {k: v for k, v in vf.items() if k not in entry}
             if missing:
                 entry.update(missing)
@@ -535,11 +583,12 @@ def score_all() -> list[dict]:
                     s["self_healing"] = adaptive.update(s)
                 except Exception:
                     s["self_healing"] = {}
+                counted_before = "duplicate" in (s["self_healing"] or {})
                 # α auto-tuner: same exactness rule — paired Briers from
                 # stabilized predictions steer the stabilizer's trust param
                 try:
                     from . import tuning
-                    tchg = tuning.update_from_score(s)
+                    tchg = {} if counted_before else tuning.update_from_score(s)
                     if tchg:
                         s["alpha_tuning"] = tchg
                 except Exception:
@@ -550,13 +599,18 @@ def score_all() -> list[dict]:
             results.append(s)
     if results or backfilled:
         _persist_scorecard(existing)
+    try:
+        adaptive.roll_daily()      # one capped step a day, after the close
+    except Exception:
+        pass
     return results
 
 
 # Fields a backfill may add to an entry that is already on disk. Filled in only
 # when missing, so a field another pass landed is never rewritten.
 _BACKFILL_FIELDS = ("self_healing", "verdict", "verdict_thresholds",
-                    "verdict_hit", "verdict_move_pct", "pre_reset")
+                    "verdict_hit", "verdict_move_pct", "pre_reset",
+                    "prob_up", "trigger")
 
 
 def _persist_scorecard(mine: list) -> None:
@@ -625,8 +679,121 @@ def load_scorecard() -> list:
 
 # ---------------------------------------------------------------- calibration stats
 
-def calibration_stats(min_samples: int = 3) -> dict:
-    """Rolling accuracy stats + suggested corrections for the prompt."""
+def valid_entries(symbol: str | None = None, horizon: str | None = None) -> list:
+    """Grades that may be counted: exact price, market open at the target."""
+    return [e for e in load_scorecard()
+            if "error" not in e
+            and "approximate" not in (e.get("actual_method") or "")
+            and (not e.get("target_et") or target_was_open(e["target_et"]))
+            and (symbol is None or e.get("symbol") == symbol)
+            and (horizon is None
+                 or horizon_bucket(e.get("horizon_tmin")) == horizon)]
+
+
+def headline(entries: list) -> list:
+    """One forecast per window. 13:35 and 13:45 describe the same move, so
+    counting both counts one outcome twice. Manual runs never count. Records
+    from before `trigger` existed: the first in the window stands."""
+    out, seen = [], set()
+    for e in sorted(entries, key=lambda e: str(e.get("created_at") or "")):
+        if e.get("trigger") == "manual":
+            continue
+        c = e.get("created_at")
+        if c:
+            b = horizon_bucket(e.get("horizon_tmin"))
+            try:
+                t = datetime.fromisoformat(c)
+                win = (f"{t:%Y%m%d%H}{t.minute // 30}" if b == "intraday_short"
+                       else str(e.get("target_et"))[:10])
+            except ValueError:
+                win = c
+            k = (e.get("symbol"), b, win)
+            if k in seen:
+                continue
+            seen.add(k)
+        out.append(e)
+    return out
+
+
+def wilson(hits: int, n: int, z: float = 1.96) -> list | None:
+    """95% interval for a hit rate; stays inside 0-1 on small samples."""
+    if not n:
+        return None
+    p, d = hits / n, 1 + z * z / n
+    mid = (p + z * z / (2 * n)) / d
+    half = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / d
+    return [round(max(mid - half, 0.0), 3), round(min(mid + half, 1.0), 3)]
+
+
+def _dir_cfg() -> tuple[float, float]:
+    try:
+        from . import settings
+        ps = settings.load()["predict"]
+        return float(ps["direction_up_min"]), float(ps["direction_down_max"])
+    except Exception:
+        return 0.55, 0.45
+
+
+def direction_call(e: dict, cfg: tuple | None = None) -> bool | None:
+    """Was the direction right? None = no call was made, or no move happened.
+
+    Every entry is judged by the app's one rule on its stored P(up), against
+    the raw sign of the move. The old test required a move over 0.05%, which
+    scores a pure coin flip well under 50% and made 50% the wrong yardstick."""
+    p, spot, actual = e.get("prob_up"), e.get("spot_at_analysis"), e.get("actual")
+    if p is None or not spot or actual is None:
+        return None
+    up, down = cfg or _dir_cfg()
+    if down < float(p) < up or actual == spot:
+        return None
+    return (float(p) >= up) == (float(actual) > float(spot))
+
+
+PROVEN_MIN_N, PROVEN_MIN_DAYS = 100, 20
+
+
+def horizon_record(symbol: str | None = None) -> list[dict]:
+    """The accuracy record, one row per horizon, never pooled."""
+    cfg, rows = _dir_cfg(), []
+    for b, name in HORIZON_NAMES.items():
+        raw = valid_entries(symbol, b)
+        ents = headline(raw)
+        if not ents:
+            continue
+        calls = [c for c in (direction_call(e, cfg) for e in ents) if c is not None]
+        band = [e["in_85"] for e in ents if "in_85" in e]
+        err = [(abs(e["point_error_pct"]), abs(e["naive_error_pct"])) for e in ents
+               if "point_error_pct" in e and "naive_error_pct" in e]
+        naive = sum(n for _, n in err)
+        br = [(float(e["prob_up"]) - (e["actual"] > e["spot_at_analysis"])) ** 2
+              for e in ents if e.get("prob_up") is not None
+              and e.get("actual") is not None and e.get("spot_at_analysis")]
+        days = len({(e.get("target_et") or "")[:10] for e in ents})
+        ci = wilson(sum(calls), len(calls))
+        skill = round(1 - sum(m for m, _ in err) / naive, 3) if naive else None
+        proven = bool(ci and ci[0] > 0.5 and (skill or 0) > 0
+                      and len(calls) >= PROVEN_MIN_N and days >= PROVEN_MIN_DAYS)
+        rows.append({
+            "horizon": b, "name": name, "n": len(ents), "days": days,
+            "left_out": len(raw) - len(ents),
+            "n_calls": len(calls),
+            "hit_rate": round(sum(calls) / len(calls), 3) if calls else None,
+            "hit_ci": ci,
+            "band85": round(sum(band) / len(band), 3) if band else None,
+            "n_band": len(band), "skill_vs_no_change": skill,
+            "brier": round(sum(br) / len(br), 3) if br else None,
+            "n_brier": len(br), "proven": proven,
+            "label": "Beats a coin flip so far" if proven else "Not proven",
+        })
+    return rows
+
+
+def calibration_stats(min_samples: int = 3, horizon: str | None = None,
+                      symbol: str | None = None) -> dict:
+    """Rolling accuracy stats + suggested corrections for the prompt.
+
+    Pass `horizon` whenever a forecast will read the result: pooled rates mix
+    different questions."""
     # Approximate grades are excluded here for the SAME reason score_all
     # keeps them out of the adaptive controller: actual_price_at's last-resort
     # fallback returns today's close however far the target has rolled over,
@@ -634,9 +801,7 @@ def calibration_stats(min_samples: int = 3) -> dict:
     # from a different day. Those used to flow into MAE / Brier / direction
     # accuracy — and calibration_stats() is injected into the LLM prompt, so
     # bogus grades were shaping the next prediction.
-    entries = [e for e in load_scorecard()
-               if "error" not in e
-               and "approximate" not in (e.get("actual_method") or "")]
+    entries = headline(valid_entries(symbol, horizon))
     if len(entries) < min_samples:
         return {"n": len(entries), "note": f"insufficient scored samples (<{min_samples})"}
 
@@ -650,7 +815,7 @@ def calibration_stats(min_samples: int = 3) -> dict:
     naive_mae = round(sum(naive_errs) / len(naive_errs), 3) if naive_errs else None
     # skill vs naive baseline: >0 means we beat "predict spot"; this is THE trust meter
     skill = round(1 - mae / naive_mae, 3) if (mae is not None and naive_mae) else None
-    dir_hit, n_dir = rate("direction_hit")
+    dir_hit, n_dir = _dir_rate(entries)
     in85, n85 = rate("in_85")
     in_max, n_max = rate("in_max")
     point_hit, n_ph = rate("point_hit")
@@ -777,7 +942,10 @@ def _trend(entries: list[dict]) -> dict:
 
         errs = [abs(e["point_error_pct"]) for e in ws if "point_error_pct" in e]
         brs = [e["brier"] for e in ws if "brier" in e]
-        return {"n": len(ws), "dir": rate("direction_hit"), "band": rate("in_85"),
+        d, nd = _dir_rate(ws)
+        # sample sizes travel with the rates: direction skips abstentions,
+        # Brier does not, so the two describe different forecasts
+        return {"n": len(ws), "dir": d, "n_dir": nd, "n_brier": len(brs), "band": rate("in_85"),
                 "brier": round(sum(brs) / len(brs), 3) if brs else None,
                 "mae": round(sum(errs) / len(errs), 3) if errs else None}
 
@@ -794,6 +962,16 @@ def _trend(entries: list[dict]) -> dict:
     return t
 
 
+def _dir_rate(entries: list) -> tuple[float | None, int]:
+    """Direction hit rate by the one rule. Entries graded before P(up) was
+    stored on the grade keep the hit they were given."""
+    cfg = _dir_cfg()
+    v = [c for c in ((direction_call(e, cfg) if e.get("prob_up") is not None
+                      else e.get("direction_hit")) for e in entries)
+         if c is not None]
+    return (round(sum(v) / len(v), 3), len(v)) if v else (None, 0)
+
+
 # ---------------------------------------------------------------- residual bias correction
 
 def bias_correction(symbol: str, horizon_tmin: float | None) -> tuple[float, int] | None:
@@ -803,24 +981,11 @@ def bias_correction(symbol: str, horizon_tmin: float | None) -> tuple[float, int
     A positive residual means we historically OVER-predict; the caller subtracts it.
     Horizon buckets keep the estimate stable: <=60min, <=1day, <=1week, longer.
     """
-    def bucket(t):
-        if t is None:
-            return "other"
-        if t <= 60:
-            return "intraday_short"
-        if t <= 390:
-            return "intraday"
-        if t <= 390 * 5:
-            return "weekly"
-        return "longer"
-
-    b = bucket(horizon_tmin)
+    b = horizon_bucket(horizon_tmin)
     residuals = [
-        e["residual_pct"] for e in load_scorecard()
-        if e.get("symbol") == symbol
-        and "residual_pct" in e
-        and bucket(e.get("horizon_tmin")) == b
+        e["residual_pct"] for e in headline(valid_entries(symbol, b))
+        if "residual_pct" in e
     ]
-    if len(residuals) < 5:
+    if len(residuals) < MIN_LEARN_N:
         return None
     return round(sum(residuals) / len(residuals), 4), len(residuals)

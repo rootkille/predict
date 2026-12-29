@@ -40,6 +40,12 @@ DEFAULTS = {
         # default comes from .env ACCOUNT_SIZE, re-read on every load() — see
         # _defaults(), because a literal here would freeze it at import.
         "account_size": config.ACCOUNT_SIZE,
+        # One direction rule for the whole app (validate.resolve_direction).
+        # Cautious starting values, not fitted ones.
+        "direction_up_min": 0.55,
+        "direction_down_max": 0.45,
+        # A trade is never shown on a price older than this.
+        "price_max_age_sec": 60.0,
     },
     "server": {
         # Shared secret for the HTTP API. Empty (the default) means no auth:
@@ -101,7 +107,9 @@ DEFAULTS = {
 WRITABLE = {
     "telegram": {"enabled": bool, "bot_token": str,
                  "default_chat_id": str, "dm_chat_id": str},
-    "predict": {"default_horizon": str, "account_size": float},
+    "predict": {"default_horizon": str, "account_size": float,
+                "direction_up_min": float, "direction_down_max": float,
+                "price_max_age_sec": float},
     "server": {"api_token": str},
     "options": {"enabled": bool, "call_min_prob": float, "put_max_prob": float,
                 "flip_margin": float,
@@ -234,6 +242,8 @@ def public_view() -> dict:
     tok = st["telegram"]["bot_token"] or config.TELEGRAM_BOT_TOKEN
     st["telegram"]["bot_token"] = ""  # write-only via the API
     st["telegram"]["token_set"] = bool(tok)
+    st["telegram"]["locked_off"] = tg_locked_off()
+    st["telegram"]["active"] = tg_enabled()
     st["telegram"]["token_mask"] = ("…" + tok[-4:]) if len(tok) > 4 else ""
     # Same treatment for the API token: an endpoint that handed it back would
     # hand the key to whoever asked, which is the one thing it is guarding.
@@ -257,8 +267,18 @@ def public_view() -> dict:
 # ---------------------------------------------------------------- resolution helpers
 # (settings.json override -> .env; call these instead of touching config directly)
 
+_OFF = ("0", "false", "no", "off")
+
+
+def tg_locked_off() -> bool:
+    """TELEGRAM_ENABLED=false in the environment turns Telegram off for this
+    MACHINE and beats settings.json, so a settings file copied from another
+    host, or a click in the UI, cannot start calls to a blocked service."""
+    return os.environ.get("TELEGRAM_ENABLED", "").strip().lower() in _OFF
+
+
 def tg_enabled() -> bool:
-    return load()["telegram"]["enabled"]
+    return not tg_locked_off() and load()["telegram"]["enabled"]
 
 
 def tg_token() -> str:
