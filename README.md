@@ -69,9 +69,12 @@ It fills `research_data/` and can be stopped and run again. Then:
 | `backtest_ranges.py --save` | refits the price ranges (uses Yahoo, not this download) |
 | `backtest_hybrid.py` | can a blend of models call direction? run with `uv run --with scikit-learn` |
 | `backtest_strategies.py` | do common option strategies pay on real prices? |
+| `backtest_fed_ranges.py --save` | refits how much Fed days widen the ranges |
+| `train_optionflow.py --save` | refits the option part of the paper signal, every quarter, after `backtest_hybrid.py`. Run with `uv run --with scikit-learn` |
 | `train_lateday.py --save` | refits the 3:30 PM paper signal, about once a year. Run with `uv run --with scikit-learn` |
 
-The 3:30 PM paper signal also needs `src/predict/lateday_model.json` (ships with
+The 3:30 PM paper signal also needs `src/predict/lateday_model.json` and
+`src/predict/optionflow_model.json` (ship with
 the code, commit it) and the Alpaca keys in `.env`. Its record is
 `predictions/lateday.json`. It never places an order.
 

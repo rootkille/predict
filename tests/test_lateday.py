@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import pytest
 
-from predict import data, lateday, ranges, scoring, ticket
+from predict import data, lateday, optionflow, ranges, scoring, ticket
 from predict.app import scheduler_due
 
 ET = ZoneInfo("America/New_York")
@@ -32,7 +32,10 @@ def desk(monkeypatch, tmp_path):
     monkeypatch.setattr(lateday, "live_inputs", lambda now: ({"SPY": spy}, None))
     monkeypatch.setattr(lateday, "features", lambda b, v, fill=False: pd.DataFrame({"x": [0]}, index=[AT.date()]))
 
-    def run(p, chains):
+    monkeypatch.setattr(optionflow, "live_inputs", lambda now: pd.Series({"x": 0.0}))
+
+    def run(p, chains, q=.5):
+        monkeypatch.setattr(optionflow, "predict", lambda row, blend: q)
         monkeypatch.setattr(lateday, "predict", lambda row: p)
         monkeypatch.setattr(data, "fetch_chain_slice", lambda s, spot, b=None: chains.get(s))
         return lateday.record(AT)
@@ -177,3 +180,54 @@ def test_a_blank_close_is_not_a_price(desk, monkeypatch):
     monkeypatch.setattr(scoring, "actual_price_at", lambda s, t: (None, "unavailable"))
     assert lateday.grade(AT.replace(hour=16, minute=25)) == 0
     assert lateday.book()[0]["trades"][0]["status"] == "open"      # tried again next time
+
+
+# --- the version with option activity
+def test_both_versions_trade_at_the_same_quotes_and_settle_apart(desk, monkeypatch):
+    asked = []
+    both = {"SPY": chain(PUTS["SPY"]["rows"] + rows("call", 740, .20, .22, 743, .02, .03))}
+    r = desk(.60, both, q=.40)
+    assert (r["call"], r["options"]["call"]) == ("up", "down")
+    monkeypatch.setattr(data, "fetch_chain_slice", lambda s, spot, b=None: asked.append(s) or both.get(s))
+    lateday.BOOK_FILE.unlink()
+    lateday.record(AT)
+    assert asked == ["SPY", "^XSP"]                        # one quote each, shared
+    monkeypatch.setattr(scoring, "_daily_close", lambda s, t: 741.0)
+    assert lateday.grade(AT.replace(hour=16, minute=20)) == 1
+    s = lateday.summary(AT)
+    assert s["markets"][0]["avg_usd"] == pytest.approx(15.70)
+    assert s["options"][0]["avg_usd"] == pytest.approx(-84.30)
+
+
+def test_an_option_failure_leaves_the_first_version_alone(desk, monkeypatch):
+    def boom(now):
+        raise ValueError("too few option trades")
+    monkeypatch.setattr(optionflow, "live_inputs", boom)
+    r = desk(.60, PUTS)
+    assert r["call"] == "up" and r["trades"][0]["status"] == "open"
+    assert r["options"]["call"] == "error" and "too few" in r["options"]["error"]
+    assert lateday.summary(AT)["options"][0]["n"] == 0
+
+
+def option_bars(extra=()):
+    r = [(s, float(k), m, 1.0, 1.1, 100 + k - 730) for s in "CP" for k in range(733, 746)
+         for m in range(570, 915, 15)]
+    return pd.DataFrame(r + list(extra), columns=["side", "strike", "m", "o", "c", "v"])
+
+
+def test_option_inputs_ignore_later_trades_and_far_strikes():
+    base = optionflow.day_inputs(option_bars(), 739.2)
+    noise = [("C", 739.0, 915, 9.0, 9.9, 1e6), ("P", 739.0, 945, 9.0, 9.9, 1e6), ("C", 750.0, 900, 9.0, 9.9, 1e6)]
+    assert optionflow.day_inputs(option_bars(noise), 739.2) == base
+    assert optionflow.day_inputs(option_bars(), float("nan")) is None
+
+
+def test_the_option_model_file_is_complete():
+    m = optionflow.model()
+    assert m["features"][0] == "blend" and len(m["trees"]) == 200
+    assert len(m["features"]) == len(m["mean"]) == len(m["scale"]) == len(m["logit"]["w"])
+    row = pd.Series(m["mean"], index=m["features"]).drop("blend")
+    assert .4 < optionflow.predict(row, .5) < .6
+    row["skew"] = float("nan")
+    with pytest.raises(ValueError, match="skew"):
+        optionflow.predict(row, .5)

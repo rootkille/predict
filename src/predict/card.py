@@ -93,7 +93,7 @@ def _slot_record(symbol: str, now: datetime) -> dict | None:
 
 def build(symbol: str = "^XSP", view: str = "day",
           now: datetime | None = None) -> dict:
-    from . import (data, features, options, plan, quality, session, settings,
+    from . import (data, events, features, options, plan, quality, session, settings,
                    ticket)
     now = now or datetime.now(ET)
     symbol = (symbol or "^XSP").upper()
@@ -102,6 +102,8 @@ def build(symbol: str = "^XSP", view: str = "day",
     cfg = st["options"]
     mkt = session.market_status(now)
 
+    sess = ticket.session_of(now)
+    fed = events.fed_day(sess)
     tk = ticket.build(symbol, now=now, cfg=cfg)
     spot = tk.get("spot")
     if spot is None:
@@ -131,7 +133,7 @@ def build(symbol: str = "^XSP", view: str = "day",
             em = session.board(symbol, now).get("expected_move_to_close")
         except Exception:
             em = None
-        if em:
+        if em and not fed:      # that range knows nothing of the decision
             out["range"] = [em["lo"], em["hi"]]
             out["range_note"] = "to the close; about 2 days in 3 stay inside"
     else:
@@ -157,7 +159,7 @@ def build(symbol: str = "^XSP", view: str = "day",
     if too_late:
         reasons = ["It is too late in the day for a new day forecast"]
 
-    sess = ticket.session_of(now)
+    out["fed"] = "unknown" if fed is None else fed
     out["day_label"] = ("Today's close" if sess == now.date()
                         else f"{sess:%A}'s close")
     if mkt["state"] != "open":

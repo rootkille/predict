@@ -96,6 +96,15 @@ def coverage() -> tuple[str, str] | None:
     return dates[0], dates[-1]
 
 
+def fed_day(d) -> bool | None:
+    """Is a Fed decision due at 14:00 on this date? None past the end of the
+    table: unknown is not the same as no."""
+    fed = [e[0] for e in EVENTS if e[3] == "fomc"]
+    if not fed or d.isoformat() > fed[-1][:4] + "-12-31":
+        return None
+    return d.isoformat() in fed
+
+
 def is_covered(when) -> bool:
     """False when `when` falls outside the table's span — including before it
     starts, which is the case that was silent."""

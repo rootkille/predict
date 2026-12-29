@@ -146,7 +146,7 @@ def main():
         out = {"fitted_on": f"{len(days)} full ^XSP sessions, {days[0][0]} to {days[-1][0]}",
                "checked": {"windows": len(PAIRS), "held_85": [round(float(c[:, 0].min()), 2),
                                                               round(float(c[:, 0].max()), 2)]},
-               **fit(days)}
+               **fit(days), "fed": ranges.table()["fed"]}   # from backtest_fed_ranges.py
         ranges.TABLE_FILE.write_text(json.dumps(out) + "\n")
         print(f"\nSaved {ranges.TABLE_FILE.name}, fitted on every day")
 

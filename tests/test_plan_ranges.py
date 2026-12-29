@@ -136,3 +136,24 @@ def test_a_half_missing_hour_is_not_read_as_a_quiet_one(monkeypatch):
     assert ranges.last_hour_range("^XSP", NOON) is None
     monkeypatch.setattr(quality, "effective_bars", lambda s: bars(90))
     assert ranges.last_hour_range("^XSP", NOON) == 1.5
+
+
+# --- Fed days
+def test_a_fed_day_widens_only_what_runs_past_the_decision():
+    plain, fed = look(0), ranges.Outlook(741.0, 0.65, 0.0, 390, None, True)
+    a, b = plain.ladder(), fed.ladder()
+    assert a[:3] == b[:3] and b[3]["points"] > a[3]["points"]
+    late, late_fed = look(275), ranges.Outlook(741.0, 0.65, 275.0, 390, None, True)
+    assert late_fed.ladder()[-1]["points"] > 1.9 * late.ladder()[-1]["points"]
+    assert late_fed.chance_finish(744.0, True) > late.chance_finish(744.0, True)
+    assert late_fed.chance_touch(744.0) > late.chance_touch(744.0)
+
+
+def test_the_app_knows_fed_days_and_admits_when_it_does_not(monkeypatch):
+    from predict import events
+    assert events.fed_day(date(2027, 1, 27)) is True
+    assert events.fed_day(date(2027, 1, 28)) is False and events.fed_day(date(2026, 12, 29)) is False
+    assert events.fed_day(date(2028, 1, 26)) is None
+    vix(monkeypatch, [("2027-01-26", 10.0)])
+    at = datetime(2027, 1, 27, 9, 0, tzinfo=ET)
+    assert ranges.outlook("^XSP", 741.0, date(2027, 1, 27), at).fed_unit

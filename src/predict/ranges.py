@@ -12,7 +12,9 @@ from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
-from . import config
+import numpy as np
+
+from . import config, events
 
 # Only measured on ^XSP. The others follow the same index.
 SYMBOLS = {"^XSP", "^GSPC", "^SPX", "SPY"}
@@ -112,18 +114,31 @@ def day_sigma_pct(session_date) -> float | None:
     return days[-1][1] / math.sqrt(config.TRADING_DAYS_PER_YEAR)
 
 
+FED_AT = 270                          # 14:00, when a Fed decision comes out
+
+
+def fed_factor(tab: dict, start: float) -> float:
+    """How much farther the price goes on a Fed day, from `start` to the close.
+    Without this the 85% range held on 9 of 30 Fed days after 14:00."""
+    f = tab["fed"]
+    return float(np.interp(start, f["from"], f["times"]))
+
+
 class Outlook:
     """Ranges and chances from `start` (minutes after the open) at `price`."""
 
     def __init__(self, price: float, sigma_pct: float, start: float, close: float,
-                 last_hour: float | None = None):
+                 last_hour: float | None = None, fed: bool = False):
         self.price, self.start, self.close = price, max(start, 0.0), close
         self.unit = price * sigma_pct / 100.0
+        # to the close on a Fed day: a quiet hour before 14:00 means nothing
+        self.fed_unit = self.unit * fed_factor(table(), self.start) if fed else None
         self.unit *= pace_factor(table(), self.start,
                                  last_hour / self.unit if last_hour else None)
 
     def _w(self, key: str, end: float) -> float:
-        return self.unit * width(table(), key, self.start, end)
+        u = self.fed_unit if self.fed_unit and end > FED_AT else self.unit
+        return u * width(table(), key, self.start, end)
 
     def ladder(self) -> list[dict]:
         marks = [m for m in CHECKPOINTS if m < self.close] + [self.close]
@@ -149,13 +164,13 @@ class Outlook:
         if not self._measurable():
             return None
         return round(chance(table(), "touch", self.start,
-                            abs(level - self.price) / self.unit), 2)
+                            abs(level - self.price) / (self.fed_unit or self.unit)), 2)
 
     def chance_finish(self, level: float, above: bool) -> float | None:
         """Chance the close is past `level` on the side asked for."""
         if not self._measurable():
             return None
-        d = (level - self.price) / self.unit * (1 if above else -1)
+        d = (level - self.price) / (self.fed_unit or self.unit) * (1 if above else -1)
         p = chance(table(), "finish", self.start, abs(d))
         return round(p if d >= 0 else 1 - p, 2)
 
@@ -176,4 +191,4 @@ def outlook(symbol: str, price: float | None, session_date,
     if start >= close:
         return None
     hour = last_hour_range(symbol, now) if start >= NODES[1] else None
-    return Outlook(float(price), s, start, close, hour)
+    return Outlook(float(price), s, start, close, hour, bool(events.fed_day(session_date)))

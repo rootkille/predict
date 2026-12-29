@@ -68,8 +68,10 @@ def data(T):
     F['tom']=((dt.day>=28)|(dt.day<=3))*1.
     F['y']=close['SPY']-now['SPY']; F['vol']=vol
     return F.dropna()
-def job(T,yr):
-    D=data(T); ys=np.array([d.year for d in D.index]); tr,te=D[ys<yr],D[ys==yr]; X=tr.drop(columns=['y','vol']);Z=te.drop(columns=['y','vol'])
+def job(T,yr,extra=None):   # extra: more inputs, one row per day
+    D=data(T)
+    if extra is not None: D=D.join(extra(D) if callable(extra) else extra,how='inner')
+    ys=np.array([d.year for d in D.index]); tr,te=D[ys<yr],D[ys==yr]; X=tr.drop(columns=['y','vol']);Z=te.drop(columns=['y','vol'])
     sc=StandardScaler().fit(X); A,Bz=np.clip(sc.transform(X),-4,4),np.clip(sc.transform(Z),-4,4); u=(tr.y>0).astype(int)
     P={'base':np.full(len(te),u.mean())}
     P['logit']=LogisticRegression(C=.003,max_iter=500).fit(A,u).predict_proba(Bz)[:,1]
@@ -77,21 +79,22 @@ def job(T,yr):
     P['boost']=HGB(max_iter=80,learning_rate=.03,max_depth=3,min_samples_leaf=80,l2_regularization=20,random_state=0).fit(A,u).predict_proba(Bz)[:,1]
     P['trees']=ET(400,max_depth=5,min_samples_leaf=40,max_features=.3,random_state=0,n_jobs=1).fit(A,u).predict_proba(Bz)[:,1]
     r=pd.DataFrame(P,index=te.index); r['y']=te.y; r['T']=T; r['yr']=yr; return r
-TS=[570,585,630,720,840,930]
-R=pd.concat(Parallel(6)(delayed(job)(T,y) for T in TS for y in range(2018,2027))); M=['logit','ridge','boost','trees']; R['equal']=R[M].mean(axis=1); lo=lambda p:np.log(p/(1-p))
-R['stack']=np.nan
-for T in TS:
-    for y in range(2019,2027):
-        a=R[(R['T']==T)&(R.yr<y)]; b=(R['T']==T)&(R.yr==y)
-        # stacked weights: learned only from earlier unseen-year forecasts, shrunk to the base rate
-        L=LogisticRegression(C=.05).fit(lo(a[M])-lo(a[['base']]).values,(a.y>0)*1); R.loc[b,'stack']=L.predict_proba(lo(R.loc[b,M])-lo(R.loc[b,['base']]).values)[:,1]
-R.rename_axis('date').reset_index().to_csv(OUT/'hybrid.csv.gz',index=False)
-rng=np.random.default_rng(1)
-for nm,lohi in(('SELECT 2019-2022',(2019,2022)),('FINAL 2023-2026',(2023,2026))):
-    print('\n==',nm)
+if __name__=='__main__':
+    TS=[570,585,630,720,840,930]
+    R=pd.concat(Parallel(6)(delayed(job)(T,y) for T in TS for y in range(2018,2027))); M=['logit','ridge','boost','trees']; R['equal']=R[M].mean(axis=1); lo=lambda p:np.log(p/(1-p))
+    R['stack']=np.nan
     for T in TS:
-        g=R[(R['T']==T)&R.yr.between(*lohi)]; up=(g.y>0).values; print(f'{T//60:02d}:{T%60:02d} n={len(g)} always-up {up.mean():.1%} brier {((g.base-up)**2).mean():.4f}')
-        for k in M+['equal','stack']:
-            p=g[k].values; ok=(p>.5)==up; df=ok*1.-up; se=df.std()/len(df)**.5; e=abs(p-g.base.values); top=e>=np.quantile(e,.8); sg=np.sign(p-g.base.values)
-            edge=(sg*(g.y-g.y.mean())*1e4).values
-            print(f'   {k:6} acc {ok.mean():.1%} ({df.mean():+.1%} ±{1.96*se:.1%}) brier {((p-up)**2).mean():.4f} | top20% acc {ok[top].mean():.1%} vs up {up[top].mean():.1%} | timing {edge.mean():+.1f}bp t={edge.mean()/edge.std()*len(edge)**.5:+.1f} | >=60%:{(p>=.6).sum()} hit {up[p>=.6].mean() if (p>=.6).any() else np.nan:.0%} <=40%:{(p<=.4).sum()} hit {1-up[p<=.4].mean() if (p<=.4).any() else np.nan:.0%}')
+        for y in range(2019,2027):
+            a=R[(R['T']==T)&(R.yr<y)]; b=(R['T']==T)&(R.yr==y)
+            # stacked weights: learned only from earlier unseen-year forecasts, shrunk to the base rate
+            L=LogisticRegression(C=.05).fit(lo(a[M])-lo(a[['base']]).values,(a.y>0)*1); R.loc[b,'stack']=L.predict_proba(lo(R.loc[b,M])-lo(R.loc[b,['base']]).values)[:,1]
+    R.rename_axis('date').reset_index().to_csv(OUT/'hybrid.csv.gz',index=False)
+    rng=np.random.default_rng(1)
+    for nm,lohi in(('SELECT 2019-2022',(2019,2022)),('FINAL 2023-2026',(2023,2026))):
+        print('\n==',nm)
+        for T in TS:
+            g=R[(R['T']==T)&R.yr.between(*lohi)]; up=(g.y>0).values; print(f'{T//60:02d}:{T%60:02d} n={len(g)} always-up {up.mean():.1%} brier {((g.base-up)**2).mean():.4f}')
+            for k in M+['equal','stack']:
+                p=g[k].values; ok=(p>.5)==up; df=ok*1.-up; se=df.std()/len(df)**.5; e=abs(p-g.base.values); top=e>=np.quantile(e,.8); sg=np.sign(p-g.base.values)
+                edge=(sg*(g.y-g.y.mean())*1e4).values
+                print(f'   {k:6} acc {ok.mean():.1%} ({df.mean():+.1%} ±{1.96*se:.1%}) brier {((p-up)**2).mean():.4f} | top20% acc {ok[top].mean():.1%} vs up {up[top].mean():.1%} | timing {edge.mean():+.1f}bp t={edge.mean()/edge.std()*len(edge)**.5:+.1f} | >=60%:{(p>=.6).sum()} hit {up[p>=.6].mean() if (p>=.6).any() else np.nan:.0%} <=40%:{(p<=.4).sum()} hit {1-up[p<=.4].mean() if (p<=.4).any() else np.nan:.0%}')

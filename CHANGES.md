@@ -207,3 +207,15 @@ the app when a file named logs/restart.request appears.
   verdict. No verdict on it before 100 graded trades.
 - Missed days are written down as missed.
 - Fixed: a blank closing price from the feed was treated as a number when grading.
+
+## Fed days and option activity (2026-12-29)
+
+- Fed days: ranges and chances that run past 14:00 are widened, and the card says
+  so. On 30 past Fed days the 85% range held 54% of the time before and 86% after
+  (each day checked with factors fitted without it). Dates come from `events.py`;
+  past its last year the card says the calendar is missing.
+- The 3:30 PM paper signal now has a second version that adds same-day SPY option
+  activity up to 15:15. On 487 unseen days it was right 55% of the time against
+  50.7%; luck alone does that about 4 times in 100. Both are recorded at the same
+  quotes and graded apart. The first version is unchanged.
+- News days and morning option activity did not help with direction; not added.

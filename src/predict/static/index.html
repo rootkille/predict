@@ -1467,8 +1467,10 @@ function ladderHtml(c) {
   const open = c.market !== 'OPEN';
   return '<section class="bc-sec"><h3>How far it could go, and by when</h3><div class="bc-scroll"><table class="bc-tbl"><tr><th>By (ET)</th><th>Likely low to high</th><th>Extreme low to high</th><th>Likely move</th></tr>'
     + c.ladder.map(r => '<tr><td>' + esc(r.by) + '</td><td><b>' + fmt(r.low) + ' to ' + fmt(r.high) + '</b></td><td>' + fmt(r.extreme_low) + ' to ' + fmt(r.extreme_high) + '</td><td>±' + fmt(r.points) + '</td></tr>').join('')
-    + '</table></div><p>Likely: stays inside the whole time on about 85 days in 100. Extreme: about 97 in 100. Neither says which way.'
-    + (c.ladder_held ? ' On past days it had not seen, the likely range held ' + Math.round(c.ladder_held[0] * 100) + '% to ' + Math.round(c.ladder_held[1] * 100) + '% of the time, depending on the hours covered.' : '')
+    + '</table></div>' + (c.fed === true ? '<p style="color:var(--text)"><b>Fed decision at 2:00 PM ET.</b> The 16:00 row and the chances on this card are widened for it, from 30 past Fed days. The price can jump either way at 2:00.</p>'
+      : c.fed === 'unknown' ? '<p style="color:var(--text)">The Fed calendar has not been filled in for this date. If the Fed meets today, these ranges are too narrow after 2:00 PM.</p>' : '')
+    + '<p>Likely: stays inside the whole time on about 85 days in 100. Extreme: about 97 in 100. Neither says which way.'
+    + (c.ladder_held && c.fed !== true ? ' On past days it had not seen, the likely range held ' + Math.round(c.ladder_held[0] * 100) + '% to ' + Math.round(c.ladder_held[1] * 100) + '% of the time, depending on the hours covered.' : '')
     + (open ? ' Measured from the opening price; the last price stands in for it until the market opens.' : '') + '</p></section>';
 }
 function lateHtml(l) {
@@ -1480,15 +1482,18 @@ function lateHtml(l) {
   else if (t && t.call === 'error') now = 'Today failed: ' + esc(t.error) + '.';
   else if (t) now = 'Today: ' + esc(t.call) + ' into the close (' + Math.round(t.prob_up * 100) + '% chance of rising).';
   const words = { 'no quote': 'no usable quote', 'no credit': 'nothing left after the bid-ask gap', open: 'open' };
-  const cell = m => {
-    const x = t && (t.trades || []).find(q => q.symbol === m.symbol);
+  const alt = t && t.options;
+  if (alt && alt.call) now += alt.call === 'error' ? ' With option activity: failed, ' + esc(alt.error) + '.'
+    : ' With option activity: ' + (alt.call === 'none' ? 'no call' : esc(alt.call)) + ' (' + Math.round(alt.prob_up * 100) + '%).';
+  const cell = (m, day) => {
+    const x = day && (day.trades || []).find(q => q.symbol === m.symbol);
     if (!x) return '–';
     const legs = 'sell ' + esc(x.short) + ' / buy ' + esc(x.long) + ' ' + esc(x.side);
     return legs + (x.status === 'closed' ? ', <b>' + usd(x.pnl_usd) + '</b>' : x.status === 'open' ? ', credit $' + fmt(x.credit) : ', ' + words[x.status]);
   };
   return '<section class="bc-sec"><h3>3:30 PM test signal: paper only, do not trade</h3><p style="color:var(--text)">' + now + '</p>'
-    + '<div class="bc-scroll"><table class="bc-tbl steps"><tr><th>Market</th><th>Today</th><th>Graded</th><th>Average</th><th>Worst</th><th>Verdict</th></tr>'
-    + l.markets.map(m => '<tr><td>' + esc(m.symbol.replace('^', '')) + '</td><td>' + cell(m) + '</td><td>' + m.n + ' of ' + l.need + '</td><td>'
+    + '<div class="bc-scroll"><table class="bc-tbl steps"><tr><th>Version</th><th>Market</th><th>Today</th><th>Graded</th><th>Average</th><th>Worst</th><th>Verdict</th></tr>'
+    + [['Prices only', l.markets, t], ['With option activity', l.options || [], alt]].flatMap(([v, ms, day]) => ms.map(m => [v, m, day])).map(([v, m, day]) => '<tr><td>' + v + '</td><td>' + esc(m.symbol.replace('^', '')) + '</td><td>' + cell(m, day) + '</td><td>' + m.n + ' of ' + l.need + '</td><td>'
       + (m.n ? usd(m.avg_usd) : '–') + '</td><td>' + (m.n ? usd(m.worst_usd) : '–') + '</td><td>' + esc(m.label) + '</td></tr>').join('')
     + '</table></div><p>Profit is per spread, sold at the bid and bought at the ask, after $1.30 in fees.'
     + (l.missed ? ' ' + l.missed + ' day' + (l.missed === 1 ? '' : 's') + ' missed.' : '') + '</p></section>';

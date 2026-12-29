@@ -5,6 +5,9 @@ selling a small same-day credit spread in that direction made about $8 a trade
 at 2c of slippage a leg, $4 at 4c, and nothing in the newer half at 4c. So it
 is recorded here against REAL bid and ask quotes until the record settles it.
 
+Two versions are recorded side by side, at the same quotes: the blend on prices
+only, and the same blend adjusted for option activity (optionflow.py).
+
 The model file is written by scripts/train_lateday.py. Reading it needs numpy
 and pandas only.
 """
@@ -231,9 +234,13 @@ def spread(symbol: str, spot: float, up: bool, sigma_pct: float, chain: dict | N
     return out
 
 
+def call_of(p: float) -> str:
+    return "none" if abs(p - .5) < CONFIDENCE else "up" if p > .5 else "down"
+
+
 def record(now: datetime | None = None) -> dict | None:
     """Write today's call. Once a day, only inside the window, full days only."""
-    from . import data, ranges, ticket
+    from . import data, optionflow, ranges, ticket
     now = now or datetime.now(ET)
     d, minute = now.date(), now.hour * 60 + now.minute
     if not config.is_trading_day(d) or config.session_close_min(d) != 960 \
@@ -242,6 +249,20 @@ def record(now: datetime | None = None) -> dict | None:
     if any(r["date"] == d.isoformat() for r in book()):
         return None
     row = {"date": d.isoformat(), "made_at": now.isoformat(timespec="seconds"), "trades": []}
+    quotes: dict = {}
+
+    def trades(p, spy, sigma):
+        out = []
+        for s in MARKETS if call_of(p) != "none" else ():
+            if s not in quotes:            # both versions trade at the same prices
+                spot = spy if s == "SPY" else ticket._live_spot(s, None, now)[0]
+                quotes[s] = spot, data.fetch_chain_slice(s, spot, 8.0) if spot else None
+            spot, chain = quotes[s]
+            if spot:
+                out.append(spread(s, spot, p > .5, sigma, chain, d.isoformat()))
+        return out
+
+    ex = ThreadPoolExecutor(1)
     try:
         bars, vix = live_inputs(now)
         f = features(bars, vix, fill=True)
@@ -253,16 +274,21 @@ def record(now: datetime | None = None) -> dict | None:
             raise ValueError("no recent VIX1D close")
         spy = float(bars["SPY"]["c"].iloc[-1])
         row.update(prob_up=round(p, 4), spy=round(spy, 2), model=model()["trained_through"],
-                   call="none" if abs(p - .5) < CONFIDENCE else "up" if p > .5 else "down")
-        if row["call"] != "none":
-            for s in MARKETS:
-                spot = spy if s == "SPY" else ticket._live_spot(s, None, now)[0]
-                if spot:
-                    row["trades"].append(spread(
-                        s, spot, p > .5, sigma,
-                        data.fetch_chain_slice(s, spot, 8.0), d.isoformat()))
+                   call=call_of(p), trades=trades(p, spy, sigma))
+        # second, and only once the first is priced: neither its failure nor its
+        # share of Alpaca's 200 calls a minute may cost the first version
+        try:
+            q = optionflow.predict(ex.submit(optionflow.live_inputs, now).result(timeout=90), p)
+            row["options"] = {"prob_up": round(q, 4), "call": call_of(q),
+                              "model": optionflow.model()["trained_through"],
+                              "trades": trades(q, spy, sigma)}
+        except Exception as e:
+            row["options"] = {"call": "error", "trades": [],
+                              "error": f"{type(e).__name__}: {e}"[:200]}
     except Exception as e:
         row.update(call="error", error=f"{type(e).__name__}: {e}"[:200])
+    finally:
+        ex.shutdown(wait=False, cancel_futures=True)
     _add(row)
     return row
 
@@ -315,9 +341,14 @@ def grade(now: datetime | None = None) -> int:
             c = close_of("SPY", r["date"])
             if c:
                 new["spy_close"] = c
-        new["trades"] = [settle(t, close_of(t["symbol"], r["date"]))
-                         if t["status"] == "open" and close_of(t["symbol"], r["date"]) else t
-                         for t in r["trades"]]
+
+        def settled(ts, day=r["date"]):
+            return [settle(t, close_of(t["symbol"], day))
+                    if t["status"] == "open" and close_of(t["symbol"], day) else t for t in ts]
+
+        new["trades"] = settled(r["trades"])
+        if r.get("options"):
+            new["options"] = {**r["options"], "trades": settled(r["options"]["trades"])}
         if new != r:
             done[r["date"]] = new
     if done:
@@ -325,13 +356,8 @@ def grade(now: datetime | None = None) -> int:
     return len(done)
 
 
-def summary(now: datetime | None = None) -> dict:
-    now = now or datetime.now(ET)
-    rows = book()
-    out = {"today": next((r for r in rows if r["date"] == now.date().isoformat()), None),
-           "days": sum(r["call"] in ("up", "down", "none") for r in rows),
-           "missed": sum(r["call"] in ("missed", "error") for r in rows),
-           "need": NEED, "markets": []}
+def _score(rows: list[dict]) -> list[dict]:
+    out = []
     for s in MARKETS:
         x = [t["pnl_usd"] for r in rows for t in r["trades"]
              if t["symbol"] == s and t["status"] == "closed"]
@@ -345,5 +371,16 @@ def summary(now: datetime | None = None) -> dict:
                 sd = float(np.std(x, ddof=1))
                 m["label"] = ("Promising" if sd and avg / sd * math.sqrt(n) >= 2
                               else "Did not work" if avg <= 0 else "Not proven")
-        out["markets"].append(m)
+        out.append(m)
+    return out
+
+
+def summary(now: datetime | None = None) -> dict:
+    now = now or datetime.now(ET)
+    rows = book()
+    out = {"today": next((r for r in rows if r["date"] == now.date().isoformat()), None),
+           "days": sum(r["call"] in ("up", "down", "none") for r in rows),
+           "missed": sum(r["call"] in ("missed", "error") for r in rows),
+           "need": NEED, "markets": _score(rows),
+           "options": _score([r["options"] for r in rows if r.get("options")])}
     return out

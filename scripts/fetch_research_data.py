@@ -18,6 +18,7 @@ import argparse
 import gzip
 import http.client
 import json
+import re
 import sys
 import threading
 import time
@@ -40,6 +41,8 @@ STOCKS = ["SPY", "QQQ", "IWM", "TLT", "HYG", "GLD", "SMH", "XLF", "UUP", "EEM"]
 FIRST_YEAR = 2016
 OPTIONS_FROM = date(2024, 2, 5)      # the first full week the service has
 ET = "America/New_York"
+# Fed statements nobody could have had in a calendar beforehand
+UNSCHEDULED = {"20191011", "20200303", "20200315", "20200323", "20200331", "20200827", "20250822"}
 _lock, _next = threading.Lock(), [0.0]
 
 
@@ -132,6 +135,28 @@ def volatility() -> None:
              OUT / f"{sym.strip('^')}.csv.gz")
 
 
+def news() -> None:
+    """Scheduled Fed decisions, inflation and jobs reports, from the Fed and BLS."""
+    def page(url: str) -> str:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=40) as r:
+            return r.read().decode("utf-8", "ignore")
+
+    fed, bls = "https://www.federalreserve.gov/monetarypolicy/", "https://www.bls.gov/"
+    rows, text = [], page(fed + "fomccalendars.htm")
+    first = min(int(y) for y in re.findall(r"monetary(20\d\d)\d{4}a", text))
+    text += "".join(page(f"{fed}fomchistorical{y}.htm") for y in range(FIRST_YEAR, first))
+    rows += [("fomc", d) for d in set(re.findall(r"monetary(20\d{6})a", text)) - UNSCHEDULED]
+    for kind, name in (("cpi", "cpi"), ("jobs", "empsit")):
+        old = re.findall(name + r"_(\d{4})(\d{4})\.", page(f"{bls}bls/news-release/{name}.htm"))
+        rows += [(kind, y + md) for md, y in set(old)]
+        for d in re.findall(r"[A-Z][a-z]{2}\. \d\d, 20\d\d", page(f"{bls}schedule/news_release/{name}.htm")):
+            rows.append((kind, datetime.strptime(d, "%b. %d, %Y").strftime("%Y%m%d")))
+    df = pd.DataFrame(sorted({r for r in rows if r[1] >= str(FIRST_YEAR)}), columns=["kind", "date"])
+    df["date"] = pd.to_datetime(df["date"]).dt.date
+    save(df, OUT / "news.csv.gz")
+
+
 def check() -> None:
     n = lambda g: len(list(OUT.glob(g)))  # noqa: E731
     years = date.today().year - FIRST_YEAR + 1
@@ -139,6 +164,7 @@ def check() -> None:
     print(f"raw SPY files  {n('spy_raw/*.csv.gz')} of {date.today().year - OPTIONS_FROM.year + 1}")
     print(f"option days    {n('options/*.csv.gz')}")
     print(f"volatility     {n('VIX*.csv.gz')} of 2")
+    print(f"news dates     {n('news.csv.gz')} of 1")
 
 
 def main() -> None:
@@ -149,6 +175,7 @@ def main() -> None:
     if not (config.ALPACA_KEY_ID and config.ALPACA_SECRET_KEY):
         sys.exit("Put ALPACA_KEY_ID and ALPACA_SECRET_KEY in .env first.")
     volatility()
+    news()
     now = date.today().year
     jobs = [(s, y, "all", OUT / "stocks" / f"{s}_{y}.csv.gz")
             for s in STOCKS for y in range(FIRST_YEAR, now + 1)]
